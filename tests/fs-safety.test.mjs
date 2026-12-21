@@ -47,6 +47,16 @@ function tryLinkDir(target, linkPath, type = process.platform === 'win32' ? 'jun
   }
 }
 
+/** The error code lstat gives for a path, or null when it succeeds. */
+function lstatCode(path) {
+  try {
+    lstatSync(path);
+    return null;
+  } catch (err) {
+    return err?.code ?? 'unknown';
+  }
+}
+
 /** The kinds of directory link this platform has: symbolic links everywhere, junctions on Windows too. */
 const LINK_KINDS = process.platform === 'win32' ? ['junction', 'dir'] : ['dir'];
 const linkLabel = (type) => (type === 'junction' ? 'junction' : 'symbolic link');
@@ -299,24 +309,25 @@ test('folderOnDisk: only "no such file" means missing; any other error is report
     t.skip('cannot create directory symlinks or junctions here');
     return;
   }
+  // Some Windows versions report a path through a junction loop as missing (ENOENT), not as ELOOP.
+  if (lstatCode(join(loop, 'scratch', NAME)) !== 'ELOOP') {
+    t.skip('this system reports a path through a link loop as missing, not as ELOOP');
+    return;
+  }
   const looped = folderOnDisk(join(loop, 'scratch', NAME));
   assert.equal(looped.exists, null, JSON.stringify(looped));
   assert.match(looped.reason, /ELOOP/);
 });
 
-test('safeRemoveScratchFolder reports a folder it cannot inspect as left alone, not as missing', (t) => {
+test('safeRemoveScratchFolder reports a folder it cannot inspect as left alone, not as missing', () => {
   const { root } = freshDirs();
-  const loop = join(root, 'loop');
-  if (!tryLinkDir(loop, loop)) {
-    t.skip('cannot create directory symlinks or junctions here');
-    return;
-  }
-  const scratch = join(loop, 'scratch');
+  // A NUL byte makes lstat fail with an error other than ENOENT on every platform.
+  const scratch = join(root, 'scratch\0');
   const r = safeRemoveScratchFolder(join(scratch, NAME), scratch, NAME);
   assert.equal(r.removed, false);
   assert.equal(r.skipped, true, JSON.stringify(r));
   assert.equal(r.code, 'unreadable');
-  assert.match(r.reason, /ELOOP/);
+  assert.match(r.reason, /Cannot inspect/);
 });
 
 test('safeRemoveScratchFolder does not follow a symlink that stands in for the session folder', (t) => {
