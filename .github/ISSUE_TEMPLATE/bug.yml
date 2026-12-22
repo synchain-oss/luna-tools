@@ -1,0 +1,27 @@
+name: 缺陷报告 / Bug report
+description: 报告错误的行为或显示 / Report incorrect behavior or display
+labels: [type/bug, status/needs-triage]
+body:
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际发生了什么？ / What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期是什么？ / What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 版本与环境 / Version and environment
+      description: 填写 luna-tools 提交或版本、LUNA 版本、操作系统和 Node.js 版本。本仓公开，请去掉用户名、本机路径和工程名。 / Include the luna-tools commit or version, LUNA version, OS, and Node.js version. This repository is public, so remove user names, local paths, and session names.
