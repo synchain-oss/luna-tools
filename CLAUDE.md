@@ -6,3 +6,4 @@
 - 工具只碰自己建的临时工程；不改 LUNA 的设置；新建工程前确认没有别的工程开着。
 - `docs/FACTS.md` 每条要写验证时的 LUNA 版本和平台；没验证过的写明未验证。
 - 不把 SDK 或 SDK 的文档、代码放进仓库。
+- 标签：只用 `.github/labels.json` 里登记的，判据见[组织标签标准](https://github.com/synchain-oss/ci-workflows/blob/main/labels/README.md)。agent 开 issue 时直接打恰好一个 `type/` 和一个 `prio/`，不打 `status/needs-triage`；评审里留到以后做的意见另加 `source/review`。PR 同样各打一个 `type/` 和 `prio/`，有关联 issue 时沿用它的。
