@@ -44,9 +44,9 @@ Unless otherwise noted, all facts below were verified on **LUNA 3.1.3.4723, Wind
 ## 6. ASIO buffer size cannot be changed via the SDK
 
 - **Observation:** When using an ASIO driver, writing `/preferences/io_buffer_size` via the SDK has no effect; reading it back returns the original value. The buffer size is controlled by the driver's own control panel.
-- **How observed:** Setting `/preferences/io_buffer_size` to 64, 512 and 2048 and reading it back.
+- **How observed:** Setting `/preferences/io_buffer_size` to 64, 512 and 2048 and reading it back. **Not verified:** whether the value follows a change made in the driver's control panel.
 - **Verified on:** LUNA 3.1.3.4723, Windows 10, 2026-12-20.
-- **Impact on tools:** `luna-tools` only reports `io_buffer_size` in `status` and never tries to modify it.
+- **Impact on tools:** `luna-tools` only reports `io_buffer_size` (in `status` and `render`) and never tries to modify it.
 
 ## 7. `post /sessions/delete_session` can return `device.database_error` on Windows
 
@@ -85,7 +85,28 @@ Unless otherwise noted, all facts below were verified on **LUNA 3.1.3.4723, Wind
 
 ## 12. `new_session` accepts `add_default_extensions: false`; its effect on an already-open session is not verified
 
-- **Observation:** `new_session` accepts `add_default_extensions: false`. **Not verified by us:** that creating a new session closes whatever session is currently open; the tools assume it might, and so refuse to run while any other session is open.
+- **Observation:** `new_session` accepts `add_default_extensions: false`. **Not verified by us:** that creating a new session closes whatever session is currently open; the tools assume it might, and so refuse to run while any other session is open. **Not verified either:** that loading a session closes the one that is open. The SDK's interface says so.
 - **How observed:** Calling `post /sessions/new_session` with `add_default_extensions: false` while no other session was open.
 - **Verified on:** LUNA 3.1.3.4723, Windows 10, 2026-12-20.
-- **Impact on tools:** `luna-tools render` always verifies no other session is open before calling `new_session`, and falls back to omitting `add_default_extensions` if an older LUNA rejects it.
+- **Impact on tools:** `luna-tools render` always verifies no other session is open before calling `new_session`, and again before it loads the new session, and falls back to omitting `add_default_extensions` if an older LUNA rejects it.
+
+## 13. When a plugin counts as loaded
+
+- **Observation:** For each insert, the SDK shows a plugin ID, whether the plugin has an instance ("loaded"), and an error code. `render` takes a plugin as loaded when its slot shows the requested ID, an instance and no error.
+- **How observed:** `render` with two VST3 plugins that work, and with a plugin ID LUNA does not know. For a plugin that works, LUNA reports an instance, no error, no license error and `plugin_power: true`. For the unknown ID, the slot shows the error `mixer.missing_plug-in`. A request for a session that does not exist is answered with an empty object, not with an error. The rest is from the SDK's interface and its mock engine. **Not verified on a real LUNA:** how long larger plugins take to load, and so whether 20 seconds are enough; what LUNA reports for a slot while its plugin is still loading; whether it answers requests at all during that time; which other error codes appear; whether a loaded plugin can lose its instance again before the export; when LUNA reports a license error or a plugin as switched off, and whether either always means that the audio is not processed; and whether an instance means that the plugin processes audio. Only the exported audio can show the last one.
+- **Verified on:** LUNA 3.1.4.4731, Windows 10, 2026-12-23, for what is described as seen above.
+- **Impact on tools:** after each insert, `luna-tools render` 0.2.0 asks LUNA for the state of that slot until the plugin is loaded, and right before the export it does the same for all slots, up to `--plugin-timeout` in total. An error or a license error is final; a plugin that is switched off and a request LUNA does not answer count as "not loaded yet". Nothing is exported otherwise.
+
+## 14. Where the sample rate comes from
+
+- **Observation:** The SDK has a sample rate on each `/devices/<id>` entry, and none on the audio engine.
+- **How observed:** `status` right after LUNA had started, before any session was opened: no device showed a rate, so the answer is `null`. With a session open, and after it was closed, the devices showed 48000, which was also the rate of the exported file. **Not verified:** other rates, and more than one device online.
+- **Verified on:** LUNA 3.1.4.4731, Windows 10, 2026-12-23.
+- **Impact on tools:** `status` and `render` report the rate that the online devices agree on, and `null` if there is none or if they differ. `render.sampleRate` is read from the exported file and does not depend on this.
+
+## 15. The first session after LUNA's start can keep it busy
+
+- **Observation:** While LUNA creates the first session after its start, it may leave other requests unanswered for longer than the SDK waits for one (15 seconds).
+- **How observed:** `render` right after LUNA had shown its Start page. Once, `get /sessions` was not answered within 15 seconds; after another start it took 2 seconds. Later sessions of the same LUNA did not show it.
+- **Verified on:** LUNA 3.1.4.4731, Windows 10, 2026-12-23.
+- **Impact on tools:** before it loads anything and when it looks for its session, `render` asks a LUNA that does not answer again, for up to a minute. It only repeats requests that change nothing.

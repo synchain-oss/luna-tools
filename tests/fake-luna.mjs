@@ -33,6 +33,24 @@ export function writeFloatWav(filePath, sampleRate, left, right = left) {
   writeFileSync(filePath, buf);
 }
 
+/**
+ * Ports a WebSocket client does not connect to (WHATWG Fetch, "bad port"), as far as a system hands
+ * them out as free ones, and LUNA's own port.
+ */
+const UNUSABLE_PORTS = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 4718, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+
+/** Let `server` listen on a free loopback port that a WebSocket client can use. */
+export async function listenOnUsablePort(server) {
+  for (;;) {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    if (!UNUSABLE_PORTS.has(port)) return port;
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
 function readSimpleFloatWav(filePath) {
   const buf = readFileSync(filePath);
   let at = 12;
@@ -84,7 +102,7 @@ export async function startFakeLuna(options = {}) {
   });
   if (engine.has('/devices')) {
     engine.addNode('/devices/mock_dev_1', {
-      properties: { name: driver.name, device_type: 'other', online: true },
+      properties: { name: driver.name, device_type: 'other', online: true, sample_rate: rate },
     });
     engine.addNode('/devices/mock_dev_1/outputs', { properties: {} });
     engine.addNode('/devices/mock_dev_1/outputs/out_1', {
@@ -145,6 +163,17 @@ export async function startFakeLuna(options = {}) {
     }
     // The session exists, but the caller never sees the reply (a lost or late answer).
     if (options.newSessionReplyLost) throw new Luna.Error('uasrv.timeout', 'new_session reply lost');
+    return res;
+  });
+
+  // Loading a session closes the one that is open: the SDK says so of LUNA, its mock does not do it.
+  const origLoadSession = sessionCmds.get('load_session');
+  sessionCmds.set('load_session', (data, eng) => {
+    const res = origLoadSession(data, eng);
+    for (const uid of eng.children('/sessions')) {
+      const background = eng.value(`/sessions/${uid}`, 'session_type') === 'device_mixer';
+      if (uid !== data.session_uid && !background) eng.removeNode(`/sessions/${uid}`);
+    }
     return res;
   });
 
@@ -347,6 +376,8 @@ export async function startFakeLuna(options = {}) {
           data = Luna.float(data);
         }
         const reply = await engine.handle(port, verb, q ? `${path}?${q}` : path, data);
+        // `loseReply(verb, path)`: LUNA did it, but its answer does not come in time.
+        if (options.loseReply?.(verb, path)) return;
         send({ path, data: reply ?? null, parameters: { ua_id } });
       } catch (err) {
         send({ path, error: err?.code ?? 'uasrv.default_error', parameters: { ua_id } });
@@ -394,13 +425,13 @@ export async function startFakeLuna(options = {}) {
     });
   });
 
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const listeningPort = await listenOnUsablePort(server);
   return {
     engine,
     log,
     sep,
     addScratchLeftover,
-    url: `ws://127.0.0.1:${server.address().port}`,
+    url: `ws://127.0.0.1:${listeningPort}`,
     close: () =>
       new Promise((r) => {
         for (const s of sockets) s.destroy();

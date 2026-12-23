@@ -1,7 +1,8 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { connect as tcpConnect } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
-import { EXIT, ToolError } from './errors.mjs';
+import { EXIT, ToolError, errorInfo } from './errors.mjs';
 import {
   checkScratchFolder,
   checkScratchPackagePath,
@@ -121,15 +122,47 @@ export function loadSdk(sdkDir) {
 }
 
 /**
+ * True when something accepts a TCP connection at `url`. The SDK reports every failed first
+ * attempt as "not running"; this tells a LUNA that hangs, or another program, from none at all.
+ */
+function portAnswers(url, timeoutMs = 1000) {
+  return new Promise((resolveAnswer) => {
+    const done = (answer) => {
+      socket.destroy();
+      resolveAnswer(answer);
+    };
+    const { hostname, port } = new URL(url);
+    const socket = tcpConnect({ host: hostname.replace(/^\[|\]$/g, ''), port: Number(port) || 80, timeout: timeoutMs });
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
+
+/** What to tell the caller when no connection came up: `not_running` or `connect_failed`. */
+async function connectError(err, url) {
+  if (err?.code === 'not_running' && !(await portAnswers(url).catch(() => false))) {
+    return new ToolError('not_running', `Cannot connect to LUNA at ${url}. Make sure LUNA is running and signed in.`, EXIT.UNAVAILABLE);
+  }
+  const why = err?.code === 'not_running' ? 'something answers there, but not the way LUNA does' : (err?.message ?? err);
+  const { rawCode } = errorInfo(err);
+  return new ToolError('connect_failed', `Failed to connect to LUNA at ${url}: ${why}`, EXIT.UNAVAILABLE, { rawCode });
+}
+
+/**
  * Connect, run `fn(luna, Luna, signal)`, and always close the connection.
  *
  * `signal` aborts on a user interrupt (`opts.signal`) or when the connection drops, with the
  * reason as the abort reason. By default the abort rejects this call at once, which is right for
  * read-only commands. A `cooperative` command instead receives the signal and must watch it
  * itself: its own `finally` runs, so it can clean up before the error propagates.
+ *
+ * `opts.versions`, if given, receives the SDK version and, once connected, LUNA's.
  */
 export async function withLuna(opts, fn, { cooperative = false } = {}) {
   const Luna = loadSdk(opts.sdk);
+  const versions = opts.versions ?? {};
+  versions.sdk = Luna.VERSION ?? null;
   const log = (level, message) => {
     if (level === 'error') process.stderr.write(`[luna] ${message}\n`);
   };
@@ -151,12 +184,7 @@ export async function withLuna(opts, fn, { cooperative = false } = {}) {
       connecting.then((late) => late?.close?.()).catch(() => undefined);
       throw opts.signal.reason;
     }
-    const code = String(err?.code ?? 'connect_failed');
-    const message =
-      code === 'not_running'
-        ? `Cannot connect to LUNA at ${opts.url}. Make sure LUNA is running and signed in.`
-        : `Failed to connect to LUNA at ${opts.url}: ${err?.message ?? err}`;
-    throw new ToolError(code, message, EXIT.UNAVAILABLE);
+    throw await connectError(err, opts.url);
   }
 
   const dropped = new AbortController();
@@ -169,12 +197,41 @@ export async function withLuna(opts, fn, { cooperative = false } = {}) {
 
   try {
     signal.throwIfAborted();
+    versions.luna = (await abortable(lunaStatus(luna), signal)).version;
     const work = fn(luna, Luna, signal);
     return await (cooperative ? work : abortable(work, signal));
   } finally {
     off?.();
     await settleWithin(luna.close(), 1000);
   }
+}
+
+/** LUNA's name and version; null where it does not say. */
+export async function lunaStatus(luna) {
+  const node = await luna.raw
+    .get('/status', { propfilter: ['name', 'version'], children: false, commands: false, flatvalue: true })
+    .catch(() => null);
+  return { name: node?.properties?.name ?? null, version: node?.properties?.version ?? null };
+}
+
+/**
+ * The buffer size and sample rate LUNA reports right now; null where it does not say. The rate is
+ * that of its devices that are online: with two different ones it is unknown which one counts.
+ */
+export async function engineFacts(luna) {
+  const buffer = await luna.raw.get('/preferences/io_buffer_size', { flatvalue: true }).catch(() => null);
+  const rates = new Set();
+  try {
+    // reload(), not load(): the SDK's load() answers a second call from memory.
+    await luna.devices.reload();
+    for (const dev of luna.devices.items) {
+      await dev.reload({ children: false, commands: false, flatvalue: true });
+      if (dev.online.value !== false && dev.sampleRate.value > 0) rates.add(dev.sampleRate.value);
+    }
+  } catch {
+    rates.clear();
+  }
+  return { bufferSize: typeof buffer === 'number' ? buffer : null, sampleRate: rates.size === 1 ? [...rates][0] : null };
 }
 
 /**
@@ -185,9 +242,12 @@ export async function withLuna(opts, fn, { cooperative = false } = {}) {
  * name they show may be stale or missing), they show no name at all, or LUNA reports them only
  * as the focused session, outside its session list.
  *
+ * `sessionUid` names our own session too, for the time before it is loaded: it is not known
+ * whether LUNA already says then which package it belongs to.
+ *
  * A lost connection is passed on (exit code 3), never taken for a session that cannot be read.
  */
-export async function openSessions(luna, packageUid) {
+export async function openSessions(luna, packageUid, sessionUid) {
   const unlessLost = (otherwise) => (err) => {
     if (isDisconnect(err, luna)) throw asDisconnect(err);
     return otherwise(err);
@@ -207,9 +267,10 @@ export async function openSessions(luna, packageUid) {
   );
   const live = list.filter((s) => !BACKGROUND_TYPES.has(s.property('session_type').value));
   let unreadable = live.filter((s) => loadFailed.has(s) || typeof s.name.value !== 'string').length;
-  const ours = packageUid
-    ? live.filter((s) => normUid(s.sessionPackageUid.value) === normUid(packageUid))
-    : [];
+  const isOurs = (uid) => Boolean(sessionUid) && normUid(uid) === normUid(sessionUid);
+  const ours = live.filter(
+    (s) => isOurs(s.uid) || (packageUid && normUid(s.sessionPackageUid.value) === normUid(packageUid)),
+  );
   const others = live.filter((s) => !ours.includes(s));
   let foreign = others.length;
   const scratchOpen = others.filter((s) => isScratchName(s.name.value)).length;
@@ -217,7 +278,7 @@ export async function openSessions(luna, packageUid) {
   const focus = await luna.raw
     .get('/sessions/focused_session', { flatvalue: true })
     .catch(unlessLost(() => undefined));
-  if (typeof focus === 'string' && /[^0-]/.test(focus) && !list.some((s) => s.uid === focus)) {
+  if (typeof focus === 'string' && /[^0-]/.test(focus) && !isOurs(focus) && !list.some((s) => s.uid === focus)) {
     const node = await luna.raw
       .get(`/sessions/${focus}`, { children: false, commands: false, flatvalue: true })
       .catch(unlessLost(() => undefined));
@@ -238,12 +299,29 @@ export async function openSessions(luna, packageUid) {
   };
 }
 
-export async function refuseForeign(luna, packageUid) {
-  const o = await openSessions(luna, packageUid);
+/**
+ * The answer of `look`, asked again for up to `ms` while LUNA is too busy to give one (right after
+ * its start, or while it loads a plugin). `look` must only read: a request that changes something
+ * may have been carried out although its answer did not come.
+ */
+export async function onceFree(look, ms, signal) {
+  for (const end = Date.now() + ms; ; ) {
+    try {
+      return await look();
+    } catch (err) {
+      if (err?.code !== 'timeout' || Date.now() >= end) throw err;
+      await sleep(500, signal);
+    }
+  }
+}
+
+export async function refuseForeign(luna, packageUid, sessionUid) {
+  const o = await openSessions(luna, packageUid, sessionUid);
   if (o.foreign > 0) {
     const hint =
       o.scratchOpen > 0
-        ? ' A luna-tools scratch session from an earlier run looks open; "luna-tools clean" can close and remove it.'
+        ? ' A luna-tools scratch session looks open, from an earlier run or from one that is still running. ' +
+          'If no other run is active, "luna-tools clean" can close and remove it.'
         : '';
     throw new ToolError(
       'session_open',
@@ -374,7 +452,7 @@ export function verifyScratchTarget({ name, scratchDir, packagePath = null, allo
 export async function findOurSession(luna, ref, { allowOthers = false } = {}) {
   checkScratchName(ref.name);
   if (!ref.packageUid) {
-    throw new ToolError('bad_args', 'Missing scratch session packageUid.', EXIT.FAIL);
+    throw new ToolError('internal', 'Missing scratch session packageUid.', EXIT.FAIL);
   }
   const { ours } = allowOthers ? await openSessions(luna, ref.packageUid) : await refuseForeign(luna, ref.packageUid);
   if (!ours) return null;
@@ -414,6 +492,14 @@ export function isOurScratchSession(session, scratchDir) {
  */
 export async function stopPlayback(session) {
   await session.transport.stop().catch(() => undefined);
+}
+
+/** Abort the unfinished exports of our own session, given by its UID. No other export is touched. */
+export async function abortExportsOf(luna, sessionUid) {
+  await luna.renders.reload();
+  for (const render of luna.renders.items) {
+    if (render.property('session_uid').value === sessionUid && !render.isTerminal) await render.abort();
+  }
 }
 
 /**
@@ -552,7 +638,7 @@ export async function deleteScratchPackage(luna, ref, { scratchDir, timeoutMs = 
   checkScratchName(ref.name);
   if (!ref.packageUid) {
     throw new ToolError(
-      'bad_args',
+      'internal',
       `Missing package UID for scratch session ${ref.name}; refusing to delete anything.`,
       EXIT.FAIL,
     );

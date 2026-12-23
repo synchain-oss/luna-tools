@@ -428,7 +428,7 @@ test('deleteScratchPackage refuses a scratch session without a package UID befor
   for (const packageUid of ['', undefined, null]) {
     await assert.rejects(
       deleteScratchPackage(stub.luna, { name, packageUid }, { scratchDir: scratch, timeoutMs: 200, pollMs: 20 }),
-      (err) => err.code === 'bad_args',
+      (err) => err.code === 'internal',
     );
   }
   assert.equal(stub.state.queries, 0);

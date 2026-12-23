@@ -1,4 +1,4 @@
-import { EXIT } from '../errors.mjs';
+import { EXIT, ToolError, errorInfo } from '../errors.mjs';
 import { withLuna } from '../luna.mjs';
 import {
   defaultCachePath,
@@ -35,7 +35,11 @@ export async function runPlugins(opts) {
     : defaultCachePath();
   const cacheResult = loadVst3Cache(cacheChoice.path);
   const cacheMatches = cacheResult.data ? matchCacheModules(cacheResult.data, opts.pattern) : [];
-  const { verdict, hint } = evaluatePluginStatus({ listed, cacheMatches });
+  const { verdict, hint } = evaluatePluginStatus({
+    listed,
+    cacheMatches,
+    cacheUnread: cacheResult.data ? null : cacheResult.found ? 'unreadable' : 'missing',
+  });
 
   const data = {
     pattern: opts.pattern,
@@ -52,10 +56,9 @@ export async function runPlugins(opts) {
     },
   };
 
-  return {
-    exitCode: verdict === 'listed' ? EXIT.OK : EXIT.FAIL,
-    data,
-  };
+  if (verdict === 'listed') return { exitCode: EXIT.OK, data };
+  data.error = errorInfo(new ToolError('plugin_not_listed', `LUNA does not list "${opts.pattern}" (${verdict}). ${hint}`));
+  return { exitCode: EXIT.FAIL, data };
 }
 
 export function formatPlugins(data) {

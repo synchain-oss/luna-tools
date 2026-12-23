@@ -1,7 +1,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DEFAULT_SCRATCH_DIR } from '../args.mjs';
-import { EXIT } from '../errors.mjs';
+import { EXIT, ToolError, errorInfo } from '../errors.mjs';
 import {
   abortable,
   asDisconnect,
@@ -74,6 +74,7 @@ export async function runClean(opts) {
         return {
           scratchDir,
           reportOnly: true,
+          leftBehind: ownOpen.length > 0 || workspaceSessions.length > 0 || diskFolders.some((f) => isScratchName(f.name)),
           foreignOpen,
           workspaceSessions,
           diskFolders,
@@ -92,6 +93,12 @@ export async function runClean(opts) {
       const removedFolders = [];
       const failed = [];
       const warnings = [];
+      // Folders of scratch sessions that had to stay. No failure, but a caller has to know.
+      let foldersLeft = false;
+      const leaveFolder = (path, reason) => {
+        foldersLeft = true;
+        warnings.push(`Left folder on disk: ${path} (${reason})`);
+      };
       // Names whose folder deleteScratchPackage already dealt with (removed it or reported why not).
       const handledFolderNames = new Set();
       if (rows.length >= QUERY_LIMIT) {
@@ -146,6 +153,7 @@ export async function runClean(opts) {
           }
           warnings.push(...del.warnings);
           if (del.folder?.removed) removedFolders.push(del.folder.path);
+          if (del.folder?.skipped) foldersLeft = true;
         } catch (err) {
           stopIfDisconnected(err);
           failed.push({ kind: 'session', name: ref.name, path: ref.path, error: messageOf(err) });
@@ -161,7 +169,7 @@ export async function runClean(opts) {
         // Gone already: nothing to do. Cannot be checked: left alone, and said so.
         const onDisk = folderOnDisk(entry.path);
         if (onDisk.exists === null) {
-          warnings.push(`Left folder on disk: ${entry.path} (${onDisk.reason})`);
+          leaveFolder(entry.path, onDisk.reason);
           continue;
         }
         if (!onDisk.exists) continue;
@@ -174,11 +182,11 @@ export async function runClean(opts) {
           inUse = await scratchNameInUse(luna, entry.name);
         } catch (err) {
           stopIfDisconnected(err);
-          warnings.push(`Left folder on disk: ${entry.path} (could not ask LUNA about it: ${messageOf(err)})`);
+          leaveFolder(entry.path, `could not ask LUNA about it: ${messageOf(err)}`);
           continue;
         }
         if (inUse) {
-          warnings.push(`Left folder on disk: ${entry.path} (LUNA still has a workspace entry or open session named "${entry.name}")`);
+          leaveFolder(entry.path, `LUNA still has a workspace entry or open session named "${entry.name}"`);
           continue;
         }
         // LUNA's answer came back, but nothing is removed after an interrupt or once the
@@ -189,7 +197,7 @@ export async function runClean(opts) {
         if (folder.removed) {
           removedFolders.push(folder.path);
         } else if (folder.skipped) {
-          warnings.push(`Left folder on disk: ${folder.path} (${folder.reason})`);
+          leaveFolder(folder.path, folder.reason);
         }
       }
 
@@ -199,6 +207,7 @@ export async function runClean(opts) {
       return {
         scratchDir,
         reportOnly: false,
+        leftBehind: foldersLeft || failed.length > 0 || rows.length >= QUERY_LIMIT,
         foreignOpen: 0,
         workspaceSessions,
         diskFolders,
@@ -212,8 +221,12 @@ export async function runClean(opts) {
     { cooperative: true },
   );
 
-  const exitCode = data.reportOnly || data.failed.length > 0 ? EXIT.FAIL : EXIT.OK;
-  return { exitCode, data };
+  if (data.reportOnly) {
+    data.error = errorInfo(new ToolError('session_open', 'Another session is open in LUNA, so nothing was removed. Please save and close it.'));
+  } else if (data.failed.length > 0) {
+    data.error = errorInfo(new ToolError('cleanup_failed', `Could not remove ${data.failed.length} of the leftovers; "failed" says why.`));
+  }
+  return { exitCode: data.error ? EXIT.FAIL : EXIT.OK, data };
 }
 
 export function formatClean(data) {

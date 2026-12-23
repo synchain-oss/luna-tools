@@ -100,8 +100,9 @@ export function matchCacheModules(cacheData, pattern) {
 /**
  * Produce one of the four verdicts:
  *   listed | needs-scan | scanned-but-not-listed | not-found
+ * `cacheUnread` says why the cache could not be looked at, if so.
  */
-export function evaluatePluginStatus({ listed, cacheMatches }) {
+export function evaluatePluginStatus({ listed, cacheMatches, cacheUnread = null }) {
   if (listed.length > 0) {
     return {
       verdict: 'listed',
@@ -118,6 +119,12 @@ export function evaluatePluginStatus({ listed, cacheMatches }) {
     return {
       verdict: 'scanned-but-not-listed',
       hint: 'The bundle was scanned by LUNA but is not listed in /plugins. It may have been rejected; check LUNA logs.',
+    };
+  }
+  if (cacheUnread) {
+    return {
+      verdict: 'not-found',
+      hint: `No matching plugin was found in /plugins. The VST3 cache was not read (${cacheUnread}), so it is not known whether a scan is needed.`,
     };
   }
   return {

@@ -2,14 +2,18 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { DEFAULT_SCRATCH_DIR } from '../args.mjs';
-import { EXIT, ToolError, exitCodeOf } from '../errors.mjs';
+import { EXIT, ToolError, errorInfo, errorTag, exitCodeOf, stepError } from '../errors.mjs';
 import {
+  abortExportsOf,
   abortable,
   closeScratchSession,
   deleteScratchPackage,
+  engineFacts,
   fileReady,
   normUid,
   loadSdk,
+  onceFree,
+  openSessions,
   ourSession,
   packageRow,
   prepareScratchDir,
@@ -42,7 +46,7 @@ async function clearChannel(channel, signal) {
  * Create the scratch session. `onRequest` is called right before `new_session` is first sent:
  * from then on LUNA may have created something, even if the call fails or its reply is lost.
  */
-async function createScratchSession(luna, ref, { loadMs = 60_000, rowMs = 10_000, onRequest, signal }) {
+async function createScratchSession(luna, ref, { loadMs = 60_000, rowMs = 10_000, busyMs, onRequest, signal }) {
   const wait = (promise) => abortable(promise, signal);
   if (await wait(packageRow(luna, ref))) {
     throw new ToolError('already_exists', `Scratch session "${ref.name}" already exists.`, EXIT.FAIL);
@@ -71,6 +75,11 @@ async function createScratchSession(luna, ref, { loadMs = 60_000, rowMs = 10_000
   if (!reply?.session_uid) {
     throw new ToolError('invalid_response', 'new_session did not return a session_uid.', EXIT.FAIL);
   }
+  // Loading a session closes the one that is open. LUNA may have taken a while to create ours, so
+  // look again: somebody may have opened a session of their own meanwhile. LUNA can be busy for a
+  // while with the first session after its start.
+  await wait(onceFree(() => refuseForeign(luna, ref.packageUid, reply.session_uid), busyMs, signal));
+  signal.throwIfAborted();
   const session = await wait(luna.sessions.loadSession(reply.session_uid, loadMs));
   const uid = session.sessionPackageUid.value ?? reply.session_package_uid;
   if (normUid(uid) !== normUid(ref.packageUid)) {
@@ -79,6 +88,83 @@ async function createScratchSession(luna, ref, { loadMs = 60_000, rowMs = 10_000
   // Wait until the workspace lists the package, so that cleanup can find and check its entry.
   await until(() => packageRow(luna, ref), rowMs, 500, signal);
   return session;
+}
+
+/**
+ * True once LUNA has answered `request`; false if it has not by `loadBy`, or within the SDK's own
+ * limit for one request. That is no refusal: LUNA may be busy loading the plugin. A request gets at
+ * least a second, so that a last look right at the limit is not lost.
+ */
+async function answered(request, loadBy) {
+  let timer;
+  const limit = new Promise((resolveLimit) => {
+    timer = setTimeout(resolveLimit, Math.max(loadBy - Date.now(), 1000), false);
+  });
+  try {
+    return await Promise.race([request.then(() => true), limit]);
+  } catch (err) {
+    if (err?.code === 'timeout') return false;
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * What LUNA says about a slot right now; null if it does not answer in time. Not slot.reload():
+ * when the slot is gone, LUNA's answer is empty, and the SDK then keeps the values it had.
+ */
+async function readSlot(luna, slot, loadBy, signal) {
+  let reply;
+  const read = luna.raw.get(slot.path, { children: false, commands: false, flatvalue: true }).then((node) => {
+    reply = node;
+  });
+  return (await answered(abortable(read, signal), loadBy)) ? (reply?.properties ?? {}) : null;
+}
+
+/** LUNA answered, but knows no such slot. */
+const isGone = (state) => state !== null && Object.keys(state).length === 0;
+
+/**
+ * Wait until every slot shows its requested plugin loaded, at the latest until `loadBy` (each slot
+ * is read at least once), and note in `inserts` what LUNA said last. An error LUNA reports for a
+ * slot is final; no answer counts as not loaded yet. Loaded means what the SDK means by it, that
+ * LUNA gave the plugin an instance, and that the plugin is not switched off.
+ */
+async function waitForInserts(luna, ref, inserts, slots, loadBy, signal) {
+  let notes = [];
+  const allLoaded = async () => {
+    // All at once: a slot without an answer must not keep the others from being asked.
+    const states = await Promise.all(slots.map((slot) => readSlot(luna, slot, loadBy, signal)));
+    notes = states.map((state) => {
+      if (state?.plugin_power === false) return ', switched off';
+      return isGone(state) ? ', no such slot any more' : '';
+    });
+    for (const [i, state] of states.entries()) {
+      const insert = inserts[i];
+      insert.error = state?.plugin_error || state?.plugin_license_error || null;
+      insert.loaded =
+        !insert.error &&
+        (state?.external_sdk_instance_id ?? null) !== null &&
+        state.plugin_power !== false &&
+        state.plugin_id === insert.pluginId;
+    }
+    const failed = inserts.find((insert) => insert.error);
+    if (failed) {
+      const message = `LUNA reports an error for plugin "${failed.pluginId}" (${failed.slot}): ${failed.error}`;
+      throw new ToolError('plugin_load_failed', message, EXIT.FAIL, { rawCode: failed.error });
+    }
+    // No slot, maybe because there is no session any more: then do not wait for it.
+    if (states.some(isGone)) await answered(ourSession(luna, ref), loadBy);
+    return inserts.every((insert) => insert.loaded);
+  };
+  if (await until(allLoaded, loadBy - Date.now(), 200, signal)) return;
+  const late = inserts.flatMap((insert, i) => (insert.loaded ? [] : [`"${insert.pluginId}" (${insert.slot}${notes[i]})`]));
+  throw new ToolError(
+    'plugin_load_timeout',
+    `Not loaded in time: ${late.join(', ')}. --plugin-timeout sets the limit.`,
+    EXIT.FAIL,
+  );
 }
 
 export async function runRender(opts) {
@@ -90,9 +176,10 @@ export async function runRender(opts) {
   if (!existsSync(wavPath)) {
     throw new ToolError('bad_args', `Input WAV file does not exist: ${wavPath}`, EXIT.USAGE);
   }
-  if (existsSync(outPath)) {
-    throw new ToolError('bad_args', `Output file already exists: ${outPath}`, EXIT.USAGE);
-  }
+  const refuseExistingOutput = () => {
+    if (existsSync(outPath)) throw new ToolError('bad_args', `Output file already exists: ${outPath}`, EXIT.USAGE);
+  };
+  refuseExistingOutput();
 
   try {
     readWavInfo(wavPath);
@@ -127,12 +214,18 @@ export async function runRender(opts) {
   // True once new_session may have been sent, so a session may exist even if the call failed.
   let created = false;
   const warnings = [];
+  // Facts for a caller that judges the audio; filled in as far as the run gets.
+  const inserts = opts.inserts.map((pluginId, i) => ({ slot: `effect_${i}`, pluginId, loaded: false, error: null }));
+  const engine = { before: null, after: null };
+  // How long to go on asking a LUNA that is too busy to answer.
+  const busyMs = opts.busyMs ?? 60_000;
 
   await withLuna(
     opts,
     async (luna, _Luna, signal) => {
-      // The render handle bounceMain returned is the only render this run may ever abort.
+      // The handle bounceMain returned: the export this run may abort (see also abortExportsOf()).
       let ourRender = null;
+      let session = null;
       let pendingBounce = null;
       let renderFinished = false;
       const wait = (promise) => abortable(promise, signal);
@@ -141,19 +234,21 @@ export async function runRender(opts) {
       // it at once; every step that changes something checks the signal first.
       try {
         signal.throwIfAborted();
-        await wait(refuseForeign(luna, ref.packageUid));
+        await wait(onceFree(() => refuseForeign(luna, ref.packageUid), busyMs, signal));
         // From the first new_session request on, cleanup must run even if creation fails half-way
         // (load timeout, UID mismatch). Cleanup only ever touches the entry with our random UID and name.
         await createScratchSession(luna, ref, {
           loadMs: opts.loadMs ?? 60_000,
           rowMs: opts.rowMs ?? 10_000,
+          busyMs,
           onRequest: () => {
             created = true;
           },
           signal,
         });
 
-        const s = await wait(ourSession(luna, ref));
+        session = await wait(onceFree(() => ourSession(luna, ref), busyMs, signal));
+        const s = session;
         signal.throwIfAborted();
         await wait(stopPlayback(s));
         await wait(s.tracks.load());
@@ -186,7 +281,9 @@ export async function runRender(opts) {
               bytes: readFileSync(wavPath),
               name: basename(wavPath),
             }),
-          );
+          ).catch((uploadErr) => {
+            throw stepError('import_failed', 'LUNA did not import the input WAV', uploadErr);
+          });
         }
 
         const ns = await until(
@@ -216,41 +313,42 @@ export async function runRender(opts) {
           }),
         );
 
-        const inserted = [];
-        for (let i = 0; i < opts.inserts.length; i += 1) {
-          signal.throwIfAborted();
-          const pluginId = opts.inserts[i];
-          const slot = await wait(
-            track.insert(pluginId, {
-              slot: `effect_${i}`,
-              timeoutMs: opts.pluginMs ?? 45_000,
-            }),
-          );
+        const slots = [];
+        let loadBy = Date.now() + opts.pluginTimeoutSec * 1000;
+        for (const insert of inserts) {
+          const { slot: slotId, pluginId } = insert;
+          const slot = track.effects.items.find((e) => e.id === slotId);
           if (!slot) {
-            throw new ToolError('no_effect', `Could not insert "${pluginId}" in slot effect_${i}.`, EXIT.FAIL);
+            throw new ToolError('plugin_load_failed', `The track has no slot ${slotId} for plugin "${pluginId}".`, EXIT.FAIL);
           }
-          inserted.push({ slot: slot.id, pluginId: slot.pluginId.value ?? pluginId });
+          slots.push(slot);
+          signal.throwIfAborted();
+          // `wait: false`: waitForInserts() does the waiting, with one limit for all plugins. LUNA may
+          // have taken a request it did not answer, so then too the slot decides.
+          await answered(wait(track.insert(pluginId, { slot: slotId, wait: false })), loadBy).catch((err) => {
+            throw stepError('plugin_load_failed', `LUNA did not accept plugin "${pluginId}" in slot ${slotId}`, err);
+          });
+          // This slot only: if LUNA goes quiet now, that is no news about the plugins before it.
+          await waitForInserts(luna, ref, [insert], [slot], loadBy, signal);
         }
 
+        const loadedAt = Date.now();
         signal.throwIfAborted();
         await wait(stopPlayback(s));
         if (opts.settleSec > 0) await sleep(opts.settleSec * 1000, signal);
-
-        await wait(track.effects.load());
-        for (const pluginId of opts.inserts) {
-          const ok = track.effects.items.find(
-            (e) => e.pluginId.value === pluginId && e.loaded.value === true && !e.pluginError.value,
-          );
-          if (!ok) {
-            throw new ToolError('plugin_gone', `Plugin "${pluginId}" is missing or reported an error.`, EXIT.FAIL);
-          }
-        }
+        engine.before = await wait(engineFacts(luna));
+        // None of this was loading time. Look again, as the last thing before the export: a plugin
+        // can fail, or start over, after it had loaded.
+        loadBy += Date.now() - loadedAt;
+        await waitForInserts(luna, ref, inserts, slots, loadBy, signal);
 
         const endSec = opts.seconds ?? ns / 1e9;
         const range = { startTick: 0, stopTick: timeline.tickAtSeconds(endSec) };
         const limitMs = opts.renderMs ?? (endSec * 2 + 60) * 1000;
-        const t0 = Date.now();
         signal.throwIfAborted();
+        // Somebody may have saved a file there since the start.
+        refuseExistingOutput();
+        const t0 = Date.now();
         const bounced = s.bounceMain({
           outputPath: outPath,
           range,
@@ -264,16 +362,24 @@ export async function runRender(opts) {
           },
           () => undefined,
         );
-        const { render } = await wait(bounced);
-        await wait(render.done(limitMs));
+        await wait(bounced.then(({ render }) => render.done(limitMs))).catch((err) => {
+          throw stepError('render_failed', 'LUNA did not finish the export', err);
+        });
         renderFinished = true;
+        const elapsedSec = (Date.now() - t0) / 1000;
+        engine.after = await wait(engineFacts(luna));
 
-        const bytes = await fileReady(outPath, 15_000, opts.fileMs ?? 300, signal);
+        const bytes = await fileReady(outPath, opts.fileWaitMs ?? 15_000, opts.fileMs ?? 300, signal);
         if (!bytes) {
           throw new ToolError('render_file_missing', `Render completed but output file was not written: ${outPath}`, EXIT.FAIL);
         }
 
-        const outInfo = readWavInfo(outPath);
+        let outInfo;
+        try {
+          outInfo = readWavInfo(outPath);
+        } catch (err) {
+          throw stepError('render_failed', 'The exported file cannot be read', err);
+        }
         renderResult = {
           out: outPath,
           bytes: outInfo.bytes,
@@ -284,24 +390,38 @@ export async function runRender(opts) {
           format: outInfo.format,
           peakLinear: outInfo.peakLinear,
           peakDbfs: outInfo.peakDbfs,
-          elapsedSec: (Date.now() - t0) / 1000,
+          nonFiniteSamples: outInfo.nonFiniteSamples,
+          elapsedSec,
           realtime: opts.realtime,
           importedBy,
-          inserts: inserted,
+          inserts,
         };
       } catch (err) {
         renderError = err;
       } finally {
-        // An export that did not finish (failed, timed out, interrupted) is aborted: only the
-        // handle bounceMain gave us, never anything else in /renders. This also applies to --keep.
+        // An export that did not finish (failed, timed out, interrupted) is aborted: the handle
+        // bounceMain gave us or, if LUNA did not confirm the start in time, what /renders lists for
+        // our own session; never anything else in there. This also applies to --keep.
         if (pendingBounce) await settleWithin(pendingBounce, 3000);
         if (ourRender && !renderFinished && !ourRender.isTerminal) await ourRender.abort().catch(() => undefined);
 
         // Cleanup is deliberately not tied to `signal` (it is not passed on below): after an
-        // interrupt, render must still close and delete its own scratch session.
+        // interrupt, render must still close and delete its own scratch session. A plugin can keep
+        // LUNA busy beyond its time limit, so wait a while for the first answer.
+        const open =
+          created && (renderError || !opts.keep)
+            ? await onceFree(() => openSessions(luna, ref.packageUid, session?.uid), opts.keep ? 0 : busyMs).catch(() => null)
+            : null;
+        if (pendingBounce && !ourRender) await abortExportsOf(luna, session.uid).catch(() => undefined);
+        // A step that failed because its session was gone fails with whatever LUNA or the SDK say then.
+        if (renderError && session && open && !open.ours && !signal.aborted && !['session_gone', 'session_open'].includes(renderError.code)) {
+          const { code, message, rawCode } = errorInfo(renderError);
+          const why = `The scratch session is no longer open in LUNA. Before that was seen: [${code}] ${message}`;
+          renderError = new ToolError('session_gone', why, EXIT.FAIL, { rawCode });
+        }
         if (created && !opts.keep) {
           try {
-            await closeScratchSession(luna, ref, { scratchDir, timeoutMs: 15_000, pollMs: 500 });
+            await closeScratchSession(luna, ref, { scratchDir, timeoutMs: opts.closeTimeoutMs ?? 15_000, pollMs: 500 });
             cleanupResult = await deleteScratchPackage(luna, ref, {
               scratchDir,
               timeoutMs: opts.deleteTimeoutMs ?? 15_000,
@@ -317,6 +437,12 @@ export async function runRender(opts) {
     { cooperative: true },
   );
 
+  const removed = cleanupResult?.deleted === true;
+  // Also true when it is not known: something was asked for, and it was not seen to be gone.
+  const leftBehind = created && !(removed && !cleanupResult.folder.skipped);
+  // Its warnings are in the common list already.
+  const { warnings: _warnings, ...cleanupFacts } = cleanupResult ?? {};
+  const cleanupInfo = cleanupError && errorInfo(stepError('cleanup_failed', 'LUNA did not let the cleanup finish', cleanupError));
   const data = {
     session: {
       name: ref.name,
@@ -326,28 +452,36 @@ export async function runRender(opts) {
       scratchDir,
     },
     render: renderResult,
-    cleanup: opts.keep
-      ? { skipped: true, reason: 'keep_requested' }
-      : !created
-        ? { skipped: true, reason: 'no_session_created' }
-        : cleanupError
-          ? { ok: false, error: cleanupError.message, code: cleanupError.code ?? 'cleanup_failed' }
-          : { ok: true, ...(cleanupResult ?? {}) },
+    inserts,
+    engine,
+    cleanup: {
+      ...(opts.keep
+        ? { skipped: true, reason: 'keep_requested' }
+        : !created
+          ? { skipped: true, reason: 'no_session_created' }
+          : cleanupInfo
+            ? { ok: false, error: cleanupInfo.message, code: cleanupInfo.code, ...(cleanupInfo.rawCode ? { rawCode: cleanupInfo.rawCode } : {}) }
+            : { ok: true, ...cleanupFacts }),
+      removed,
+      leftBehind,
+    },
     warnings,
-    ...(renderError ? { error: { code: renderError.code ?? 'render_failed', message: renderError.message } } : {}),
   };
 
   if (renderError) {
     if (cleanupError) {
       warnings.push(`Cleanup also failed: ${cleanupError.message}`);
     }
+    data.error = errorInfo(renderError);
     return { exitCode: exitCodeOf(renderError), data };
   }
   if (cleanupError) {
+    data.error = cleanupInfo;
     return { exitCode: exitCodeOf(cleanupError), data };
   }
-  if (!opts.keep && created && cleanupResult?.deleted === false) {
+  if (!opts.keep && created && !removed) {
     // Nothing was deleted (LUNA listed no entry): the scratch session is left behind, so this is not a success.
+    data.error = errorInfo(new ToolError('not_listed', 'LUNA lists no workspace entry for the scratch session, so it was closed but not deleted.'));
     return { exitCode: EXIT.FAIL, data };
   }
   return { exitCode: EXIT.OK, data };
@@ -362,11 +496,12 @@ export function formatRender(data) {
     lines.push(`Output:   ${r.out}`);
     lines.push(`Size:     ${r.bytes} bytes`);
     lines.push(`Duration: ${r.durationSec.toFixed(3)} s (${r.sampleRate} Hz, ${r.channels} ch, ${r.bitDepth}-bit ${r.format})`);
-    lines.push(`Peak:     ${peak}`);
+    lines.push(`Peak:     ${peak}${r.nonFiniteSamples ? ` (without ${r.nonFiniteSamples} samples that are NaN or infinite)` : ''}`);
     lines.push(`Mode:     ${r.realtime ? 'realtime' : 'offline'} (rendered in ${r.elapsedSec.toFixed(2)} s, imported by ${r.importedBy})`);
   }
-  if (data.error) {
-    lines.push(`Render failed [${data.error.code}]: ${data.error.message}`);
+  // With a result, the error is about the cleanup, which has its own lines below.
+  if (data.error && !data.render) {
+    lines.push(`Render failed ${errorTag(data.error)}: ${data.error.message}`);
   }
   if (data.session.kept) {
     lines.push(`Scratch session kept: ${data.session.name}`);
@@ -380,7 +515,7 @@ export function formatRender(data) {
   } else if (data.cleanup.ok) {
     lines.push(`Cleanup:  deleted scratch session ${data.session.name}`);
   } else {
-    lines.push(`Cleanup failed [${data.cleanup.code}]: ${data.cleanup.error}`);
+    lines.push(`Cleanup failed ${errorTag(data.cleanup)}: ${data.cleanup.error}`);
     lines.push(cleanHint);
   }
   for (const w of data.warnings ?? []) {

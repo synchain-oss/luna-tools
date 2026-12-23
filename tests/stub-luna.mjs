@@ -17,7 +17,7 @@ export function makeStubSdkDir() {
   const dir = mkdtempSync(join(tmpdir(), 'luna-tools-stub-sdk-'));
   writeFileSync(
     join(dir, 'index.cjs'),
-    'module.exports = { connect: async (options) => (globalThis.__lunaToolsStubConnect ? globalThis.__lunaToolsStubConnect(options) : globalThis.__lunaToolsStubLuna) };\n',
+    'module.exports = { VERSION: \'9.9.9\', connect: async (options) => (globalThis.__lunaToolsStubConnect ? globalThis.__lunaToolsStubConnect(options) : globalThis.__lunaToolsStubLuna) };\n',
   );
   return dir;
 }
@@ -56,14 +56,14 @@ export const connectionLost = () => Object.assign(new Error('connection lost'), 
  * @param deleteMode 'ok' (the entry and its folder on disk go) | 'db-error-removes' (the entry
  *                  goes, the folder stays, device.database_error) | 'db-error-sticky' (both stay,
  *                  device.database_error) | 'throws'
- * @param closeMode  'ok' | 'stuck' (close is accepted but the session stays open)
+ * @param closeMode  'ok' | 'stuck' (close is accepted but the session stays open) | 'throws'
  * @param rowAppearsAfterDelete  a row that only shows up in queries once deletePackage was called
  *
  * `state.ops` records every save, close and delete in the order they happened:
  * `save <package uid>`, `close <session uid>`, `delete <package uid>`.
  * `drop()` loses the connection: the status turns `disconnected`, its listeners are told, and
  * every request after that fails with code `disconnected`. `reconnect()` brings it back, as the
- * SDK does on its own.
+ * SDK does on its own. `addSession` opens one more session and returns it.
  */
 export function makeStubLuna({
   rows = [],
@@ -156,6 +156,7 @@ export function makeStubLuna({
         request();
         state.ops.push(`close ${uid}`);
         state.closed.push(uid);
+        if (closeMode === 'throws') throw Object.assign(new Error('close refused'), { code: 'uasrv.default_error' });
         if (closeMode === 'ok') state.sessions = state.sessions.filter((s) => s.uid !== uid);
       },
       deletePackage: async (uid) => {
@@ -184,5 +185,10 @@ export function makeStubLuna({
   };
   const drop = () => setStatus('disconnected');
   const reconnect = () => setStatus('connected');
-  return { luna, state, drop, reconnect };
+  const addSession = (s) => {
+    const session = makeSession(s, state.sessions.length);
+    state.sessions.push(session);
+    return session;
+  };
+  return { luna, state, drop, reconnect, addSession, request };
 }

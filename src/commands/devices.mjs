@@ -3,7 +3,8 @@ import { withLuna } from '../luna.mjs';
 
 export async function runDevices(opts) {
   const data = await withLuna(opts, async (luna) => {
-    let drivers = [];
+    // Null, not an empty list, where LUNA does not say.
+    let drivers;
     try {
       await luna.drivers.load();
       drivers = (luna.drivers.connected.value ?? []).map((d) => ({
@@ -14,10 +15,10 @@ export async function runDevices(opts) {
         numOutputs: d.num_outputs ?? null,
       }));
     } catch {
-      drivers = [];
+      drivers = null;
     }
 
-    const devices = [];
+    let devices = [];
     try {
       await luna.devices.load();
       for (const dev of luna.devices.items) {
@@ -52,7 +53,7 @@ export async function runDevices(opts) {
         }
       }
     } catch {
-      // Devices subtree unavailable.
+      devices = null;
     }
 
     return { drivers, devices };
@@ -62,8 +63,10 @@ export async function runDevices(opts) {
 }
 
 export function formatDevices(data) {
-  const lines = [`Connected drivers (${data.drivers.length}):`];
-  if (data.drivers.length === 0) {
+  const lines = [`Connected drivers (${data.drivers?.length ?? 'unknown'}):`];
+  if (!data.drivers) {
+    lines.push('  (unavailable)');
+  } else if (data.drivers.length === 0) {
     lines.push('  (none)');
   } else {
     for (const d of data.drivers) {
@@ -72,6 +75,10 @@ export function formatDevices(data) {
   }
 
   lines.push('');
+  if (!data.devices) {
+    lines.push('Device outputs:', '  (unavailable)');
+    return lines.join('\n');
+  }
   const withOutputs = data.devices.filter((d) => d.outputs.length > 0);
   lines.push(`Device outputs (${withOutputs.length} device${withOutputs.length === 1 ? '' : 's'} with outputs):`);
   if (withOutputs.length === 0) {
