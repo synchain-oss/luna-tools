@@ -48,7 +48,9 @@ async function clearChannel(channel, signal) {
  */
 async function createScratchSession(luna, ref, { loadMs = 60_000, rowMs = 10_000, busyMs, onRequest, signal }) {
   const wait = (promise) => abortable(promise, signal);
-  if (await wait(packageRow(luna, ref))) {
+  // LUNA can be busy for a while with the first session after its start: every look is repeated then.
+  const look = (fn) => wait(onceFree(fn, busyMs, signal));
+  if (await look(() => packageRow(luna, ref))) {
     throw new ToolError('already_exists', `Scratch session "${ref.name}" already exists.`, EXIT.FAIL);
   }
   const body = {
@@ -57,11 +59,14 @@ async function createScratchSession(luna, ref, { loadMs = 60_000, rowMs = 10_000
     session_package_uid: ref.packageUid,
   };
   const post = async (extra) => {
-    const o = await wait(refuseForeign(luna, ref.packageUid));
+    const o = await look(() => refuseForeign(luna, ref.packageUid));
     if (o.ours) throw new ToolError('already_exists', 'Scratch session is already open.', EXIT.FAIL);
     signal.throwIfAborted();
     onRequest();
-    return wait(luna.raw.post('/sessions/new_session', { ...body, ...extra }));
+    const sent = luna.raw.post('/sessions/new_session', { ...body, ...extra });
+    // Kept even if an interrupt ends the wait for the reply: the cleanup finds our session by it too.
+    sent.then((answer) => (ref.sessionUid = answer?.session_uid)).catch(() => undefined);
+    return wait(sent);
   };
   let reply;
   try {
@@ -76,9 +81,8 @@ async function createScratchSession(luna, ref, { loadMs = 60_000, rowMs = 10_000
     throw new ToolError('invalid_response', 'new_session did not return a session_uid.', EXIT.FAIL);
   }
   // Loading a session closes the one that is open. LUNA may have taken a while to create ours, so
-  // look again: somebody may have opened a session of their own meanwhile. LUNA can be busy for a
-  // while with the first session after its start.
-  await wait(onceFree(() => refuseForeign(luna, ref.packageUid, reply.session_uid), busyMs, signal));
+  // look again: somebody may have opened a session of their own meanwhile.
+  await look(() => refuseForeign(luna, ref.packageUid, reply.session_uid));
   signal.throwIfAborted();
   const session = await wait(luna.sessions.loadSession(reply.session_uid, loadMs));
   const uid = session.sessionPackageUid.value ?? reply.session_package_uid;
@@ -86,7 +90,7 @@ async function createScratchSession(luna, ref, { loadMs = 60_000, rowMs = 10_000
     throw new ToolError('identity_mismatch', 'Created session package UID does not match requested UID.', EXIT.FAIL);
   }
   // Wait until the workspace lists the package, so that cleanup can find and check its entry.
-  await until(() => packageRow(luna, ref), rowMs, 500, signal);
+  await until(() => look(() => packageRow(luna, ref)), rowMs, 500, signal);
   return session;
 }
 
@@ -137,7 +141,8 @@ async function waitForInserts(luna, ref, inserts, slots, loadBy, signal) {
     // All at once: a slot without an answer must not keep the others from being asked.
     const states = await Promise.all(slots.map((slot) => readSlot(luna, slot, loadBy, signal)));
     notes = states.map((state) => {
-      if (state?.plugin_power === false) return ', switched off';
+      if (state === null) return ', no answer from LUNA';
+      if (state.plugin_power === false) return ', switched off';
       return isGone(state) ? ', no such slot any more' : '';
     });
     for (const [i, state] of states.entries()) {
@@ -184,7 +189,8 @@ export async function runRender(opts) {
   try {
     readWavInfo(wavPath);
   } catch (err) {
-    throw new ToolError('bad_args', `Cannot read input WAV "${wavPath}": ${err.message}`, EXIT.USAGE);
+    const { rawCode } = errorInfo(err);
+    throw new ToolError('bad_args', `Cannot read input WAV "${wavPath}": ${err.message}`, EXIT.USAGE, { rawCode });
   }
 
   // Fail on a missing or broken SDK before creating anything or printing the cleanup note.
@@ -221,7 +227,9 @@ export async function runRender(opts) {
   const busyMs = opts.busyMs ?? 60_000;
 
   await withLuna(
-    opts,
+    // Right after its start LUNA can take longer than the usual 15 s to create or load a session. Those requests
+    // change something, so they are never sent again: their one answer has to be waited for.
+    { ...opts, requestTimeoutMs: opts.requestTimeoutMs ?? 60_000 },
     async (luna, _Luna, signal) => {
       // The handle bounceMain returned: the export this run may abort (see also abortExportsOf()).
       let ourRender = null;
@@ -370,6 +378,9 @@ export async function runRender(opts) {
         engine.after = await wait(engineFacts(luna));
 
         const bytes = await fileReady(outPath, opts.fileWaitMs ?? 15_000, opts.fileMs ?? 300, signal);
+        if (!bytes && existsSync(outPath)) {
+          throw new ToolError('render_failed', `The exported file is empty, or was not seen to be complete in time: ${outPath}`, EXIT.FAIL);
+        }
         if (!bytes) {
           throw new ToolError('render_file_missing', `Render completed but output file was not written: ${outPath}`, EXIT.FAIL);
         }
@@ -403,16 +414,18 @@ export async function runRender(opts) {
         // bounceMain gave us or, if LUNA did not confirm the start in time, what /renders lists for
         // our own session; never anything else in there. This also applies to --keep.
         if (pendingBounce) await settleWithin(pendingBounce, 3000);
-        if (ourRender && !renderFinished && !ourRender.isTerminal) await ourRender.abort().catch(() => undefined);
+        // Remembered, because the handle can still arrive during the look below.
+        const handle = ourRender;
+        if (handle && !renderFinished && !handle.isTerminal) await handle.abort().catch(() => undefined);
 
         // Cleanup is deliberately not tied to `signal` (it is not passed on below): after an
         // interrupt, render must still close and delete its own scratch session. A plugin can keep
         // LUNA busy beyond its time limit, so wait a while for the first answer.
         const open =
           created && (renderError || !opts.keep)
-            ? await onceFree(() => openSessions(luna, ref.packageUid, session?.uid), opts.keep ? 0 : busyMs).catch(() => null)
+            ? await onceFree(() => openSessions(luna, ref.packageUid, ref.sessionUid), opts.keep ? 0 : busyMs).catch(() => null)
             : null;
-        if (pendingBounce && !ourRender) await abortExportsOf(luna, session.uid).catch(() => undefined);
+        if (pendingBounce && !handle) await abortExportsOf(luna, session.uid).catch(() => undefined);
         // A step that failed because its session was gone fails with whatever LUNA or the SDK say then.
         if (renderError && session && open && !open.ours && !signal.aborted && !['session_gone', 'session_open'].includes(renderError.code)) {
           const { code, message, rawCode } = errorInfo(renderError);
@@ -448,17 +461,17 @@ export async function runRender(opts) {
       name: ref.name,
       packageUid: ref.packageUid,
       created,
-      kept: Boolean(opts.keep),
+      kept: Boolean(opts.keep) && created,
       scratchDir,
     },
     render: renderResult,
     inserts,
     engine,
     cleanup: {
-      ...(opts.keep
-        ? { skipped: true, reason: 'keep_requested' }
-        : !created
-          ? { skipped: true, reason: 'no_session_created' }
+      ...(!created
+        ? { skipped: true, reason: 'no_session_created' }
+        : opts.keep
+          ? { skipped: true, reason: 'keep_requested' }
           : cleanupInfo
             ? { ok: false, error: cleanupInfo.message, code: cleanupInfo.code, ...(cleanupInfo.rawCode ? { rawCode: cleanupInfo.rawCode } : {}) }
             : { ok: true, ...cleanupFacts }),

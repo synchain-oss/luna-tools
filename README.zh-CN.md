@@ -79,10 +79,12 @@ luna-tools render --wav in.wav --out out.wav --insert com.example.vst3.012345678
 - `--insert <pluginId>` — 要插入的插件 ID（可重复，按顺序插入）
 - `--realtime` — 实时导出（会从监听输出出声）
 - `--seconds <N>` — 导出长度（秒，默认取输入 WAV 长度）
-- `--plugin-timeout <N>` — 等插件加载的上限（秒，所有插件合计，默认 `20`）
+- `--plugin-timeout <N>` — 等插件加载的上限（秒，所有插件合计，默认 `60`）
 - `--settle <N>` — 导出前等待秒数（默认 `2`）
 - `--keep` — 保留临时工程，不关闭不删除
 - `--scratch-dir <dir>` — 临时工程目录（默认系统临时目录下的 `luna-tools-scratch`）。`render` 和 `clean` 会先建好它（不存在时），然后一律用它的真实路径（解析掉链接）：交给 LUNA 的是这个路径，核对 LUNA 回答时比较的也是这个路径。
+
+`--seconds`、`--plugin-timeout` 和 `--settle` 最大为 `86400`（一天）。导出超过「两倍长度加 60 秒」还没完成，就会被中止。
 
 插件一律用默认设置：`render` 目前还不能设插件参数。
 
@@ -91,7 +93,7 @@ luna-tools render --wav in.wav --out out.wav --insert com.example.vst3.012345678
 安全保障：
 
 - 如果 LUNA 里开着别的工程，直接拒绝运行。工具按「`new_session` 会关掉当前开着的工程」来防（这一点未验证，见 [FACTS 第 12 条](docs/FACTS.md)）。加载临时工程之前会再查一次，因为按 SDK 的说法，加载也会关掉开着的工程。正好在那一刻打开的工程仍可能被关掉，所以 `render` 运行期间请不要操作 LUNA。
-- 只操作自己新建的临时工程。存盘、关闭、删除之前，都会同时核对 package UID 和名字。
+- 只操作自己新建的临时工程。存盘、关闭、删除之前，都会同时核对 package UID 和名字。LUNA 还没报告新工程属于哪个包时，改用 LUNA 给这个工程本身的 UID 来核对。
 - 关闭工程、删除工程库条目、删除文件夹之前过的是同一道核对，因为 `delete_session` 成功时 LUNA 自己就可能把文件夹删掉（[FACTS 第 7 条](docs/FACTS.md)）：名字严格符合 `render` 生成的格式；LUNA 报告的路径正好是 `<scratch 目录>/<名字>/<名字>.luna`（开着的工程也可以是 `<scratch 目录>/<名字>`），Windows 上比较时不分大小写、两种斜杠都认；磁盘上的 `<scratch 目录>/<名字>` 如果存在，必须是真正的目录（不是符号链接或联接），且真实路径的父目录就是 scratch 目录。有一项不满足就什么都不关、不删，只报告。
 - 只有当 LUNA 里没有别的同名工程库条目或开着的同名工程时（Windows 和 macOS 上名字比较不分大小写），才删除工程库条目。如果 LUNA 返回的匹配结果已满一页，或者有开着的工程读不到名字（包括 LUNA 只以「焦点工程」报告的开着的工程），都按「名字还在用」处理。询问 LUNA 时连接断了，就不再删任何东西（退出码 `3`）。
 - 导出前，LUNA 必须报告每个指定的插件都已加载、处于开启状态，且没有错误或授权错误，否则什么都不导出。
@@ -152,7 +154,7 @@ LUNA_SDK=/path/to/luna-sdk/dist node --test
 
 - `--json` 在任何情况下都输出一个对象，带 `outputVersion` 和 `versions`，所有命令的错误都放在 `error` 里。[错误代码](docs/JSON.md#error-codes)是一份固定的清单；LUNA 自己的代码改放在 `error.rawCode`。顶层的 `code` 和 `message` 仍然保留。
 - `render` 报告 `inserts`、`engine`（导出前后的缓冲大小和采样率）、`render.nonFiniteSamples`、`cleanup.removed` 和 `cleanup.leftBehind`。`clean` 也报告 `leftBehind`。
-- LUNA 没有回答的列表，`devices` 报告为 `null`，不再是空列表。
+- LUNA 没有回答的内容，`devices` 和 `status` 报告为 `null`，不再是空列表。
 - `render` 会等所有插件加载好，上限由 `--plugin-timeout` 决定。`plugin_load_failed` 和 `plugin_load_timeout` 取代了 `plugin_gone`。
 - `--exit-with-stdin`：调用它的程序退出时，停下并收拾（退出码 `4`）。
 

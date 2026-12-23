@@ -61,6 +61,10 @@ async function runWith(limits, argv, stub) {
   return (await runRender({ ...parseArgs([...argv, '--sdk', SDK_DIR]), notice: () => undefined, ...limits })).data;
 }
 
+/** The error the SDK rejects a request with that LUNA did not answer in time. */
+const noAnswer = () => Object.assign(new Error('did not answer'), { code: 'timeout' });
+const sigint = () => new ToolError('interrupted', 'Interrupted by SIGINT.', EXIT.SIGINT);
+
 let counter = 0;
 function renderArgs(...extra) {
   counter += 1;
@@ -110,6 +114,16 @@ test('a code of LUNA or Node goes to rawCode; error.code stays in the list', asy
   assert.deepEqual(system.json.error, { code: 'internal', message: 'no', rawCode: 'EACCES' });
   const bug = await run(['plugins', 'x'], failing(new TypeError('oops')));
   assert.deepEqual(bug.json.error, { code: 'internal', message: 'oops' });
+
+  // Also when luna-tools has a code of its own for what went wrong.
+  const broken = join(TMP, 'broken-sdk');
+  mkdirSync(broken);
+  writeFileSync(join(broken, 'index.cjs'), "require('./missing.cjs');");
+  const { stdout, exitCode } = await runCli(['status', '--sdk', broken, '--json']);
+  const { error } = checkContract(stdout, exitCode);
+  assert.deepEqual([error.code, error.rawCode], ['sdk_load_failed', 'MODULE_NOT_FOUND']);
+  const unreadable = await run(['render', '--wav', TMP, '--out', join(TMP, 'never.wav')]);
+  assert.deepEqual([unreadable.json.error.code, unreadable.json.error.rawCode], ['bad_args', 'EISDIR']);
 });
 
 // ---- One object, whatever happens ----
@@ -212,15 +226,64 @@ test('render reports the plugins, the engine before and after the export, and th
 
 test('devices: a list LUNA did not give is null, not empty', async () => {
   const stub = makeRenderStub();
-  const noAnswer = async () => Promise.reject(Object.assign(new Error('did not answer'), { code: 'timeout' }));
+  const unanswered = async () => Promise.reject(noAnswer());
   stub.luna.drivers = { load: async () => undefined, connected: { value: [] } };
-  stub.luna.devices.load = noAnswer;
+  stub.luna.devices.load = unanswered;
   const { json } = await run(['devices'], stub);
   assert.deepEqual([json.drivers, json.devices], [[], null]);
-  stub.luna.drivers.load = noAnswer;
+  stub.luna.drivers.connected.value = undefined;
+  assert.equal((await run(['devices'], stub)).json.drivers, null, 'an answer without the list');
+  stub.luna.drivers.load = unanswered;
   assert.equal((await run(['devices'], stub)).json.drivers, null);
   const text = await runCli(['devices', '--sdk', SDK_DIR]);
   assert.equal(text.stdout.match(/\(unavailable\)/g).length, 2, text.stdout);
+});
+
+test('devices: what LUNA did not say about one device is null, and the device stays in the list', async () => {
+  const stub = makeRenderStub();
+  const answered = async () => undefined;
+  const unanswered = async () => Promise.reject(noAnswer());
+  const output = (ioType) => ({ id: 'out', name: {}, stemFormat: {}, inUse: {}, ioType: { value: ioType }, property: () => ({ value: ioType }) });
+  const device = (id, name, load, loadOutputs, items = []) => ({ id, name: { value: name }, load, outputs: { load: loadOutputs, items } });
+  stub.luna.drivers = { load: answered, connected: { value: [] } };
+  Object.defineProperty(stub.luna, 'devices', {
+    value: {
+      load: answered,
+      items: [
+        device('a', 'A', answered, answered, [output(undefined), output([]), output('CtrlRoom')]),
+        device('b', 'B', answered, unanswered),
+        device('c', undefined, unanswered, unanswered),
+        device('d', undefined, unanswered, answered),
+        device('e', 'E', answered, answered),
+        device('f', undefined, answered, answered), // LUNA says: no name, no outputs
+      ],
+    },
+  });
+  const { json } = await run(['devices'], stub);
+  assert.deepEqual(json.devices.map((d) => [d.id, d.name, d.outputs?.map((o) => o.ioType) ?? null]), [
+    ['a', 'A', [null, [], ['CtrlRoom']]],
+    ['b', 'B', null],
+    ['c', null, null],
+    ['d', null, []],
+    ['e', 'E', []],
+  ]);
+  const { stdout } = await runCli(['devices', '--sdk', SDK_DIR]);
+  assert.match(stdout, /1 device with outputs/);
+  assert.match(stdout, /B:\n {4}\(unavailable\)/);
+});
+
+test('status: the active drivers are null, not an empty list, when LUNA does not say', async () => {
+  for (const [load, value, drivers, shown] of [
+    [async () => Promise.reject(noAnswer()), undefined, null, '(unavailable)'],
+    [async () => undefined, undefined, null, '(unavailable)'],
+    [async () => undefined, [], [], '(none)'],
+  ]) {
+    const stub = makeRenderStub();
+    stub.luna.activeAudioEngine = { load, enabled: {}, engineType: {}, devices: { value } };
+    assert.deepEqual((await run(['status'], stub)).json.audioEngine, { enabled: null, type: null, drivers });
+    const { stdout } = await runCli(['status', '--sdk', SDK_DIR]);
+    assert.ok(stdout.includes(`Active driver: ${shown}`), stdout);
+  }
 });
 
 test('render: the last look at the plugins comes right before the export, and elapsedSec is the export alone', async () => {
@@ -289,6 +352,146 @@ for (const named of [true, false]) {
   });
 }
 
+for (const unanswered of ['/sessions/focused_session', '/sessions/user_session']) {
+  test(`render: a look at the open sessions in which LUNA does not answer ${unanswered} does not count as "nobody is there"`, async () => {
+    const stub = makeRenderStub();
+    const { post, get } = stub.luna.raw;
+    const { loadSession } = stub.luna.sessions;
+    let theirs = false; // open and focused, but not in LUNA's list
+    let asked = 0;
+    let loaded = false;
+    stub.luna.raw.post = async (...args) => {
+      const reply = await post(...args);
+      theirs = true;
+      return reply;
+    };
+    stub.luna.raw.get = async (path) => {
+      if (theirs && path === unanswered && (asked += 1) === 1) throw noAnswer();
+      if (theirs && path === '/sessions/focused_session') return 'user_session';
+      if (theirs && path === '/sessions/user_session') return { properties: { name: 'Private Song' } };
+      return get(path);
+    };
+    stub.luna.sessions.loadSession = async (uid) => {
+      loaded = true;
+      return loadSession(uid);
+    };
+    const { json } = await run(renderArgs().argv, stub);
+    assert.equal(loaded, false, 'loading ours would have closed theirs');
+    assert.equal(json.error?.code, 'session_open', JSON.stringify(json));
+    assert.deepEqual(stub.state.ops, []);
+  });
+}
+
+test('a background session of LUNA that it does not describe in time is not called an open session', async () => {
+  const withMixer = (unanswered) => {
+    const stub = makeRenderStub({ sessions: [{ name: 'mixer', type: 'device_mixer' }] });
+    const [mixer] = stub.state.sessions;
+    let known = false;
+    mixer.property = () => ({ value: known ? 'device_mixer' : undefined });
+    mixer.load = async () => {
+      if ((unanswered -= 1) >= 0) throw noAnswer();
+      known = true;
+    };
+    return stub;
+  };
+  const { json } = await run(renderArgs().argv, withMixer(1));
+  assert.equal(json.error, null, JSON.stringify(json.error));
+  for (const argv of [['status'], ['clean', '--scratch-dir', join(TMP, 'c')]]) {
+    const { json: lost } = await run(argv, withMixer(1));
+    assert.deepEqual([lost.error?.code, lost.error?.rawCode], ['luna_error', 'timeout'], argv[0]);
+    assert.equal((await run(argv, withMixer(0))).json.error, null);
+  }
+});
+
+test('render gives LUNA a minute for each answer, because creating and loading a session cannot be asked for twice', async () => {
+  const limits = async (argv) => {
+    const stub = makeRenderStub();
+    let options;
+    await run(argv, stub, { connect: (o) => ((options = o), stub.luna) });
+    return options.requestTimeoutMs;
+  };
+  assert.equal(await limits(renderArgs().argv), 60_000);
+  assert.equal(await limits(['status']), 15_000);
+});
+
+test('render: an interrupt right before the scratch session is loaded means it is not loaded', async () => {
+  // The interrupt falls into the few turns between the last answer and the request to load.
+  for (let turns = 0; turns < 30; turns += 1) {
+    const interrupt = new AbortController();
+    const stub = makeRenderStub();
+    const { get } = stub.luna.raw;
+    const { loadSession } = stub.luna.sessions;
+    let loadedAfter = false;
+    stub.luna.raw.get = async (path) => {
+      if (path === '/sessions/focused_session' && stub.state.sessions.length) {
+        void (async () => {
+          for (let i = 0; i < turns; i += 1) await undefined;
+          interrupt.abort(sigint());
+        })();
+      }
+      return get(path);
+    };
+    stub.luna.sessions.loadSession = async (uid) => {
+      loadedAfter ||= interrupt.signal.aborted;
+      return loadSession(uid);
+    };
+    const { json } = await run(renderArgs().argv, stub, { signal: interrupt.signal });
+    assert.equal(json.error.code, 'interrupted');
+    assert.equal(loadedAfter, false, `${turns} turns after the answer`);
+    assert.equal(json.cleanup.leftBehind, false, JSON.stringify(json.cleanup));
+  }
+});
+
+for (const [what, interrupted] of [['an interrupt while LUNA creates it', true], ['a failure to load it', false]]) {
+  test(`render: after ${what}, the scratch session is ours in the cleanup too, although LUNA does not name its package yet`, async () => {
+    const interrupt = new AbortController();
+    const stub = makeRenderStub();
+    const { post } = stub.luna.raw;
+    stub.luna.raw.post = async (...args) => {
+      const reply = await post(...args);
+      stub.state.sessions.at(-1).sessionPackageUid.value = undefined;
+      if (interrupted) interrupt.abort(sigint());
+      return reply;
+    };
+    stub.luna.sessions.loadSession = async () => Promise.reject(noAnswer());
+    const { argv, scratch } = renderArgs();
+    const { json } = await run(argv, stub, { signal: interrupt.signal });
+    assert.equal(json.error.code, interrupted ? 'interrupted' : 'luna_error', JSON.stringify(json.error));
+    assert.equal(json.cleanup.leftBehind, false, JSON.stringify(json.cleanup));
+    assert.equal(stub.state.sessions.length, 0, 'closed');
+    assert.deepEqual(readdirSync(scratch), []);
+  });
+}
+
+test('render: a session LUNA does not close is not taken for closed while LUNA does not name its package yet', async () => {
+  const stub = makeRenderStub({ closeMode: 'stuck' });
+  const { post } = stub.luna.raw;
+  stub.luna.raw.post = async (...args) => {
+    const reply = await post(...args);
+    stub.state.sessions.at(-1).sessionPackageUid.value = undefined;
+    return reply;
+  };
+  stub.luna.sessions.loadSession = async () => Promise.reject(noAnswer());
+  const data = await runWith({ closeTimeoutMs: 100 }, renderArgs().argv, stub);
+  assert.equal(data.cleanup.code, 'close_failed', JSON.stringify(data.cleanup));
+  assert.deepEqual(stub.state.deleted, [], 'the package of an open session');
+});
+
+test('render: a session with the UID of ours, but of another package, is not saved or closed', async () => {
+  const stub = makeRenderStub();
+  const { post } = stub.luna.raw;
+  stub.luna.raw.post = async (...args) => {
+    const reply = await post(...args);
+    stub.state.sessions.at(-1).sessionPackageUid.value = 'e'.repeat(32);
+    return reply;
+  };
+  const { json } = await run(renderArgs().argv, stub);
+  assert.equal(json.error.code, 'identity_mismatch');
+  assert.equal(json.cleanup.code, 'identity_mismatch', JSON.stringify(json.cleanup));
+  assert.equal(json.cleanup.leftBehind, true);
+  assert.deepEqual(stub.state.ops, []);
+});
+
 test('render: a file that appears at --out during the run is not overwritten', async () => {
   const { argv, out, scratch } = renderArgs();
   const stub = makeRenderStub();
@@ -318,6 +521,50 @@ for (const [what, options] of [
     assert.deepEqual(readdirSync(scratch), []);
   });
 }
+
+test('render: when somebody opened their own session in place of ours, that is what the error says', async () => {
+  const stub = makeRenderStub({ plugins: { [A]: ['loaded', 'closed'] } });
+  const { reloadList } = stub.luna.sessions;
+  stub.luna.sessions.reloadList = async () => {
+    if (stub.state.steps.includes('slot') && !stub.state.sessions.length) stub.addSession({ uid: 'theirs', name: 'Private Song', packageUid: 'f' });
+    return reloadList();
+  };
+  const { json } = await run(renderArgs('--insert', A).argv, stub);
+  assert.equal(json.error.code, 'session_open', JSON.stringify(json.error));
+  assert.match(json.error.message, /^Another session is open/);
+});
+
+test('render aborts its export also when LUNA confirms its start only during the cleanup, with --keep too', async () => {
+  const interrupt = new AbortController();
+  const stub = makeRenderStub();
+  const { post } = stub.luna.raw;
+  const { reloadList } = stub.luna.sessions;
+  let confirm;
+  const confirmed = new Promise((resolve) => (confirm = resolve));
+  stub.luna.raw.post = async (...args) => {
+    const reply = await post(...args);
+    const session = stub.state.sessions.at(-1);
+    const { bounceMain } = session;
+    session.bounceMain = async (options) => {
+      const started = await bounceMain(options);
+      started.render.done = () => new Promise(() => undefined);
+      setTimeout(() => interrupt.abort(sigint()), 20);
+      await confirmed;
+      return started;
+    };
+    return reply;
+  };
+  stub.luna.sessions.reloadList = async () => {
+    if (interrupt.signal.aborted) {
+      confirm();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return reloadList();
+  };
+  const { json } = await run(renderArgs('--keep').argv, stub, { signal: interrupt.signal });
+  assert.equal(json.error.code, 'interrupted');
+  assert.equal(stub.state.aborted.length, 1, 'aborted, and once');
+});
 
 test('render aborts an export whose start LUNA did not confirm in time, and only its own', async () => {
   const stub = makeRenderStub({ exportMode: 'no reply' });
@@ -361,6 +608,42 @@ for (const [what, when] of [
     assert.deepEqual(stub.state.exports, []);
   });
 }
+
+test('render: every look before the first change to the session is repeated when LUNA does not answer; a refusal is not', async () => {
+  const stub = makeRenderStub();
+  const { post } = stub.luna.raw;
+  const unanswered = { query: 0, reloadList: 0 };
+  let ready = false;
+  for (const [obj, method] of [[stub.luna.workspace, 'query'], [stub.luna.sessions, 'reloadList']]) {
+    const ask = obj[method];
+    let again = false;
+    // Every request is answered only the second time.
+    obj[method] = async (...args) => {
+      again = !again;
+      if (ready || !again) return ask(...args);
+      unanswered[method] += 1;
+      throw noAnswer();
+    };
+  }
+  stub.luna.raw.post = async (...args) => {
+    const reply = await post(...args);
+    stub.state.sessions.at(-1).tracks.load = async () => (ready = true);
+    return reply;
+  };
+  const { json } = await run(renderArgs().argv, stub);
+  assert.equal(json.error, null, JSON.stringify(json.error));
+  assert.deepEqual(unanswered, { query: 2, reloadList: 4 });
+
+  const refusing = makeRenderStub();
+  let asked = 0;
+  refusing.luna.sessions.reloadList = async () => {
+    asked += 1;
+    throw Object.assign(new Error('refused'), { code: 'uasrv.default_error' });
+  };
+  const data = await runWith({ busyMs: 3000 }, renderArgs().argv, refusing);
+  assert.equal(data.error.rawCode, 'uasrv.default_error');
+  assert.equal(asked, 1);
+});
 
 test('render: the cleanup waits while LUNA is too busy to answer, but not for ever', async () => {
   const busy = (answersAfter) => {
@@ -442,6 +725,11 @@ test('render: render_file_missing when the export finishes without a file; close
   assert.equal(missing.error.code, 'render_file_missing');
   assert.equal(missing.render, null);
   assert.equal(missing.cleanup.leftBehind, false);
+  // A file that is there, but has no audio in it, is not missing.
+  const { argv, out } = renderArgs();
+  const onExport = () => writeFileSync(out, Buffer.alloc(44));
+  const empty = await runWith({ fileWaitMs: 100, fileMs: 20 }, argv, makeRenderStub({ exportMode: 'missing', onExport }));
+  assert.equal(empty.error.code, 'render_failed', JSON.stringify(empty.error));
   const open = await runWith({ closeTimeoutMs: 100 }, renderArgs().argv, makeRenderStub({ closeMode: 'stuck' }));
   assert.equal(open.error.code, 'close_failed');
   assert.ok(open.render);
@@ -500,9 +788,9 @@ test('render: a connection lost during the cleanup is that, not a failed cleanup
   assert.equal(json.cleanup.leftBehind, true);
 });
 
-for (const [what, options, extra, code] of [
-  ['LUNA refuses to close it', { closeMode: 'throws' }, [], 'cleanup_failed'],
-  ['its entry cannot be deleted', { deleteMode: 'throws' }, [], 'delete_failed'],
+for (const [what, options, extra, code, rawCode] of [
+  ['LUNA refuses to close it', { closeMode: 'throws' }, [], 'cleanup_failed', 'uasrv.default_error'],
+  ['its entry cannot be deleted', { deleteMode: 'throws' }, [], 'delete_failed', 'uasrv.default_error'],
   ['LUNA no longer lists its entry', { onExport: (state) => state.rows.splice(0) }, [], 'not_listed'],
   ['--keep was given', {}, ['--keep'], undefined],
 ]) {
@@ -510,6 +798,9 @@ for (const [what, options, extra, code] of [
     const { argv, scratch } = renderArgs(...extra);
     const { json } = await run(argv, makeRenderStub(options));
     assert.equal(json.error?.code, code, JSON.stringify(json));
+    assert.equal(json.error?.rawCode, rawCode);
+    assert.equal(json.cleanup.rawCode, rawCode);
+    assert.equal(json.session.kept, !code);
     assert.ok(json.render, 'the export itself is reported');
     assert.equal(json.cleanup.leftBehind, true);
     assert.equal(json.cleanup.removed, false);
@@ -531,9 +822,52 @@ test('render: a folder that has to stay is left behind too; a run that created n
   assert.equal(kept.json.cleanup.removed, true);
   assert.equal(kept.json.cleanup.leftBehind, true, JSON.stringify(kept.json.cleanup));
 
-  const none = await run(renderArgs().argv, makeRenderStub({ sessions: [{ name: 'x', packageUid: 'f' }] }));
-  assert.equal(none.json.cleanup.leftBehind, false);
-  assert.equal(none.json.session.created, false);
+  for (const extra of [[], ['--keep']]) {
+    const foreign = makeRenderStub({ sessions: [{ name: 'x', packageUid: 'f' }] });
+    const none = await run(renderArgs(...extra).argv, foreign);
+    assert.equal(none.json.cleanup.leftBehind, false);
+    assert.equal(none.json.cleanup.reason, 'no_session_created');
+    assert.deepEqual([none.json.session.created, none.json.session.kept], [false, false]);
+    const text = await runCli([...renderArgs(...extra).argv, '--sdk', SDK_DIR], { notice: () => undefined });
+    assert.doesNotMatch(text.stdout, /kept|luna-tools clean/);
+  }
+});
+
+test('render: a delete whose answer is lost counts as done when LUNA no longer lists the entry, and as failed when it does', async () => {
+  for (const carriedOut of [true, false]) {
+    const stub = makeRenderStub();
+    const remove = stub.luna.sessions.deletePackage;
+    stub.luna.sessions.deletePackage = async (uid) => {
+      if (carriedOut) await remove(uid);
+      throw noAnswer();
+    };
+    const data = await runWith({ deleteTimeoutMs: 100, deletePollMs: 20 }, renderArgs().argv, stub);
+    assert.equal(data.cleanup.removed, carriedOut, JSON.stringify(data.cleanup));
+    assert.equal(data.cleanup.leftBehind, !carriedOut);
+    assert.deepEqual([data.error?.code, data.error?.rawCode], carriedOut ? [undefined, undefined] : ['delete_failed', 'timeout']);
+    if (carriedOut) {
+      assert.equal(data.cleanup.databaseError, false);
+      assert.match(data.warnings.join(), /did not answer delete_session in time, but the workspace entry was removed/);
+    }
+  }
+});
+
+test('render: once the entry is deleted, a name check without an answer is no failed delete; only a folder that is left stays', async () => {
+  for (const folderStays of [true, false]) {
+    const stub = makeRenderStub({ deleteMode: folderStays ? 'db-error-removes' : 'ok' });
+    const { get } = stub.luna.raw;
+    stub.luna.raw.get = async (path) => {
+      if (stub.state.deleted.length) throw noAnswer();
+      return get(path);
+    };
+    const { argv, scratch } = renderArgs();
+    const { json } = await run(argv, stub);
+    assert.equal(json.error, null, JSON.stringify(json.error));
+    assert.equal(json.cleanup.removed, true);
+    assert.equal(json.cleanup.leftBehind, folderStays, JSON.stringify(json.cleanup));
+    assert.equal(json.warnings.some((w) => w.startsWith('Left folder on disk')), folderStays, JSON.stringify(json.warnings));
+    assert.equal(readdirSync(scratch).length, folderStays ? 1 : 0);
+  }
 });
 
 // ---- Waiting for the plugins ----
@@ -553,17 +887,17 @@ for (const [what, shows, extra] of [
   });
 }
 
-for (const [what, shows, code, rawCode] of [
+for (const [what, shows, code, rawCode, note] of [
   ['reports an error', ['loading', 'mixer.missing_plug-in'], 'plugin_load_failed', 'mixer.missing_plug-in'],
   ['reports an error only after it had loaded', ['loaded', 'mixer.crashed'], 'plugin_load_failed', 'mixer.crashed'],
   ['never loads', ['loading'], 'plugin_load_timeout', undefined],
   ['has no license', ['loading', 'unlicensed'], 'plugin_load_failed', 'mixer.plugin_not_licensed'],
-  ['is switched off', ['off'], 'plugin_load_timeout', undefined],
+  ['is switched off', ['off'], 'plugin_load_timeout', undefined, ', switched off'],
   ['is replaced by another one', ['replaced'], 'plugin_load_timeout', undefined],
-  ['loses its slot after it had loaded', ['loaded', 'gone'], 'plugin_load_timeout', undefined],
-  ['stops being loaded and does not come back', ['loaded', 'loading'], 'plugin_load_timeout', undefined],
-  ['keeps LUNA from answering', ['timeout'], 'plugin_load_timeout', undefined],
-  ['keeps LUNA from answering at all', ['silent'], 'plugin_load_timeout', undefined],
+  ['loses its slot after it had loaded', ['loaded', 'gone'], 'plugin_load_timeout', undefined, ', no such slot any more'],
+  ['stops being loaded and does not come back', ['loaded', 'loading'], 'plugin_load_timeout', undefined, ''],
+  ['keeps LUNA from answering', ['timeout'], 'plugin_load_timeout', undefined, ', no answer from LUNA'],
+  ['keeps LUNA from answering at all', ['silent'], 'plugin_load_timeout', undefined, ', no answer from LUNA'],
 ]) {
   test(`render exports nothing when a plugin ${what}, and cleans up`, async () => {
     const { argv, scratch, out } = renderArgs('--insert', A, '--insert', B, '--plugin-timeout', '0.5');
@@ -573,12 +907,13 @@ for (const [what, shows, code, rawCode] of [
     assert.equal(json.error.code, code, JSON.stringify(json.error));
     assert.equal(json.error.rawCode, rawCode);
     assert.match(json.error.message, /effect_1/);
+    if (note !== undefined) assert.ok(json.error.message.includes(`(effect_1${note})`), json.error.message);
     assert.deepEqual(json.inserts[0], { slot: 'effect_0', pluginId: A, loaded: true, error: null });
     assert.deepEqual(json.inserts[1], { slot: 'effect_1', pluginId: B, loaded: false, error: rawCode ?? null });
     assert.deepEqual(stub.state.exports, []);
     assert.equal(existsSync(out), false);
     assert.deepEqual(readdirSync(scratch), []);
-    assert.ok(Date.now() - t0 < 5000, '--plugin-timeout is the limit, not the default of 20 s');
+    assert.ok(Date.now() - t0 < 5000, '--plugin-timeout is the limit, not the default of 60 s');
   });
 }
 
@@ -623,9 +958,9 @@ test('an interrupt ends the wait for a plugin at once', async () => {
   }
 });
 
-test('--plugin-timeout defaults to 20 s and takes positive numbers only; a slot the track does not have is an error', async () => {
+test('--plugin-timeout defaults to 60 s and takes positive numbers only; a slot the track does not have is an error', async () => {
   const base = ['render', '--wav', 'a', '--out', 'b'];
-  assert.equal(parseArgs(base).pluginTimeoutSec, 20);
+  assert.equal(parseArgs(base).pluginTimeoutSec, 60);
   assert.equal(parseArgs([...base, '--plugin-timeout', '1.5']).pluginTimeoutSec, 1.5);
   for (const bad of ['0', '-1', 'soon']) assert.throws(() => parseArgs([...base, '--plugin-timeout', bad]), /positive number/);
   // A timer of more than 2^31 ms fires at once, so a caller's "no limit" would turn into none at all.

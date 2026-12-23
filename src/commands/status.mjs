@@ -6,17 +6,19 @@ export async function runStatus(opts) {
     const status = await lunaStatus(luna);
     const engine = await engineFacts(luna);
 
-    let audioEngine = { enabled: null, type: null, drivers: [] };
+    // Null, not an empty list, where LUNA does not say.
+    let audioEngine = { enabled: null, type: null, drivers: null };
     try {
       await luna.activeAudioEngine.load();
       audioEngine = {
         enabled: luna.activeAudioEngine.enabled.value ?? null,
         type: luna.activeAudioEngine.engineType.value ?? null,
-        drivers: (luna.activeAudioEngine.devices.value ?? []).map((d) => ({
-          id: d.id ?? null,
-          name: d.name ?? null,
-          type: d.type ?? null,
-        })),
+        drivers:
+          luna.activeAudioEngine.devices.value?.map((d) => ({
+            id: d.id ?? null,
+            name: d.name ?? null,
+            type: d.type ?? null,
+          })) ?? null,
       };
     } catch {
       // Older engines may not expose active_audio_engine.
@@ -40,13 +42,13 @@ export async function runStatus(opts) {
 }
 
 export function formatStatus(data) {
-  const drivers = data.audioEngine.drivers.map((d) => d.name).filter(Boolean);
+  const drivers = data.audioEngine.drivers?.map((d) => d.name).filter(Boolean);
   const lines = [
     `LUNA:          ${data.luna.name ?? 'LUNA'} ${data.luna.version ?? '(unknown version)'}`,
     `Buffer size:   ${data.ioBufferSize ?? '(unavailable)'}`,
     `Sample rate:   ${data.sampleRate ?? '(unavailable)'}`,
     `Audio engine:  ${data.audioEngine.enabled === null ? '(unavailable)' : data.audioEngine.enabled ? 'enabled' : 'disabled'}${data.audioEngine.type ? ` (${data.audioEngine.type})` : ''}`,
-    `Active driver: ${drivers.length ? drivers.join(', ') : '(none)'}`,
+    `Active driver: ${!drivers ? '(unavailable)' : drivers.length ? drivers.join(', ') : '(none)'}`,
     `Open sessions: ${data.openSessions.count} (scratch: ${data.openSessions.scratchCount}, other: ${data.openSessions.otherCount})`,
   ];
   return lines.join('\n');

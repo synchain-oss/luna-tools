@@ -13,6 +13,7 @@ import { after, test } from 'node:test';
 import { parseArgs } from '../src/args.mjs';
 import { runCli } from '../src/cli.mjs';
 import { runClean } from '../src/commands/clean.mjs';
+import { runDevices } from '../src/commands/devices.mjs';
 import { formatRender, runRender } from '../src/commands/render.mjs';
 import { ToolError } from '../src/errors.mjs';
 import { makeSessionName } from '../src/paths.mjs';
@@ -178,6 +179,14 @@ test('devices lists connected drivers and device outputs', { skip: SKIP_REASON }
   assert.deepEqual(json.devices[0].outputs[0].ioType, ['CtrlRoom']);
 });
 
+test('devices: outputs LUNA did not give in time are null, not an empty list', { skip: SKIP_REASON }, async (t) => {
+  const f = await startFakeLuna({ hangOnce: (verb, path) => path === '/devices/mock_dev_1/outputs' });
+  t.after(() => f.close());
+
+  const { data } = await runDevices({ ...parseArgs(['devices', '--url', f.url]), requestTimeoutMs: 700 });
+  assert.deepEqual(data.devices, [{ id: 'mock_dev_1', name: 'Mock Audio Device', outputs: null }]);
+});
+
 // ---- exit code 3 ----
 
 test('exit code 3: nothing listens at --url', { skip: SKIP_REASON }, async () => {
@@ -274,6 +283,21 @@ test('render --keep leaves the session; clean then saves, closes and deletes it 
   assert.equal(existsSync(folder), false);
   assert.equal(f.engine.children('/sessions').length, 0);
   assert.equal(f.engine.children('/workspace/sessions').length, 0);
+});
+
+test('render asks for the sample rate again after the export', { skip: SKIP_REASON }, async (t) => {
+  const f = await startFakeLuna();
+  t.after(() => f.close());
+  const renderCmds = f.engine.nodes.get('/renders').commands;
+  const start = renderCmds.get('start');
+  renderCmds.set('start', (data, eng) => {
+    f.engine.nodes.get('/devices/mock_dev_1').properties.set('sample_rate', 96000); // and nobody is told
+    return start(data, eng);
+  });
+
+  const { json } = await runJson(renderArgv(f, 'rate').argv);
+  assert.equal(json.error, null, JSON.stringify(json.error));
+  assert.deepEqual([json.engine.before.sampleRate, json.engine.after.sampleRate], [48000, 96000]);
 });
 
 test('render cleans up a session that was created even though new_session failed', { skip: SKIP_REASON }, async (t) => {

@@ -79,10 +79,12 @@ Options:
 - `--insert <pluginId>` — plugin ID to insert (repeatable, applied in order)
 - `--realtime` — bounce in real time (emits sound through monitors)
 - `--seconds <N>` — bounce length in seconds (default: input WAV length)
-- `--plugin-timeout <N>` — seconds the plugins may take to load, all together (default: `20`)
+- `--plugin-timeout <N>` — seconds the plugins may take to load, all together (default: `60`)
 - `--settle <N>` — seconds to wait before bouncing (default: `2`)
 - `--keep` — leave the scratch session open and intact
 - `--scratch-dir <dir>` — directory for scratch sessions (default: OS temp dir `/luna-tools-scratch`). `render` and `clean` create it if needed and then use its real path (links resolved): that is the path LUNA gets and the path its answers are checked against.
+
+`--seconds`, `--plugin-timeout` and `--settle` take at most `86400` (a day). An export that has not finished after twice its length plus 60 seconds is aborted.
 
 Plugins run with their default settings: `render` cannot set plugin parameters yet.
 
@@ -91,7 +93,7 @@ Before it creates anything, `render` prints one line to stderr with the scratch 
 Safety guarantees:
 
 - Refuses to run if any other session is open in LUNA. The tool assumes `new_session` closes the session that is open (not verified, see [FACTS entry 12](docs/FACTS.md)), so it guards against that. It looks again right before it loads the scratch session, because that closes the open one too, according to the SDK. A session you open at that very moment can still be closed, so leave LUNA alone while `render` runs.
-- Only ever operates on the scratch session it created. Before it saves, closes or deletes anything, it checks both the package UID and the name.
+- Only ever operates on the scratch session it created. Before it saves, closes or deletes anything, it checks both the package UID and the name. While LUNA does not name the package of the new session yet, the UID that LUNA gave the session itself takes its place.
 - The same check guards closing the session, deleting its workspace entry and removing its folder, because a successful `delete_session` can remove the folder itself ([FACTS entry 7](docs/FACTS.md)): the name has exactly the format `render` generates; the path LUNA reports is exactly `<scratch dir>/<name>/<name>.luna` (for an open session, also `<scratch dir>/<name>`), compared without case and with either slash on Windows; and `<scratch dir>/<name>` on disk, if it exists, is a real directory (not a symbolic link or junction) whose real parent is the scratch directory. If any of this fails, nothing is closed or deleted, and the failure is reported.
 - The workspace entry is deleted only while no other workspace entry or open session in LUNA has the same name (compared without case on Windows and macOS). If LUNA answers with a full page of matches, or an open session's name cannot be read (including one LUNA reports only as the focused session), the name counts as taken. If the connection is lost while LUNA is being asked, nothing more is deleted (exit code `3`).
 - Exports nothing unless LUNA reports every requested plugin as loaded, switched on, and without an error or a license error, right before the export.
@@ -152,7 +154,7 @@ For programs that call `luna-tools` and read its JSON:
 
 - `--json` prints one object in every case, with `outputVersion`, `versions`, and the error in `error` for every command. The [error codes](docs/JSON.md#error-codes) are a fixed list; LUNA's own code is now in `error.rawCode`. `code` and `message` at the top level are still there.
 - `render` reports `inserts`, `engine` (buffer size and sample rate before and after the export), `render.nonFiniteSamples`, `cleanup.removed` and `cleanup.leftBehind`. `clean` reports `leftBehind` too.
-- `devices` reports `null`, not an empty list, for what LUNA did not say.
+- `devices` and `status` report `null`, not an empty list, for what LUNA did not say.
 - `render` waits for all plugins, up to `--plugin-timeout`. `plugin_load_failed` and `plugin_load_timeout` replace `plugin_gone`.
 - `--exit-with-stdin` stops and cleans up when the calling program goes away (exit code `4`).
 

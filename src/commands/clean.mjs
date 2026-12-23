@@ -66,6 +66,8 @@ export async function runClean(opts) {
 
       const rows = await abortable(luna.workspace.query({ search: SCRATCH_PREFIX, limit: QUERY_LIMIT }), signal);
       const matchingRows = rows.filter((r) => rowCheck(r, scratchDir).ok);
+      // Also true for an entry in the scratch directory that has a generated name, but another path.
+      const entriesLeft = rows.some((r) => isScratchName(r.name) && isInsideDir(r.path, scratchDir));
       const workspaceSessions = matchingRows.map((r) => ({ uid: r.uid, name: r.name, path: r.path }));
 
       // An interrupt or a lost connection is reported as such, not as "report only" (exit code 1).
@@ -74,7 +76,12 @@ export async function runClean(opts) {
         return {
           scratchDir,
           reportOnly: true,
-          leftBehind: ownOpen.length > 0 || workspaceSessions.length > 0 || diskFolders.some((f) => isScratchName(f.name)),
+          // An open session whose name cannot be read may be a scratch session too.
+          leftBehind:
+            open.scratchOpen + open.unreadable > 0 ||
+            entriesLeft ||
+            rows.length >= QUERY_LIMIT ||
+            diskFolders.some((f) => isScratchName(f.name)),
           foreignOpen,
           workspaceSessions,
           diskFolders,
@@ -83,7 +90,7 @@ export async function runClean(opts) {
           removedFolders: [],
           failed: [],
           warnings: [
-            'A session that does not belong to luna-tools is open in LUNA; reporting leftovers only without deleting anything.',
+            'A session is open in LUNA that is not known to be a luna-tools scratch session of this scratch directory; reporting leftovers only without deleting anything.',
           ],
         };
       }
@@ -93,10 +100,10 @@ export async function runClean(opts) {
       const removedFolders = [];
       const failed = [];
       const warnings = [];
-      // Folders of scratch sessions that had to stay. No failure, but a caller has to know.
-      let foldersLeft = false;
+      // Folders or entries of scratch sessions that had to stay. No failure, but a caller has to know.
+      let somethingLeft = false;
       const leaveFolder = (path, reason) => {
-        foldersLeft = true;
+        somethingLeft = true;
         warnings.push(`Left folder on disk: ${path} (${reason})`);
       };
       // Names whose folder deleteScratchPackage already dealt with (removed it or reported why not).
@@ -109,6 +116,7 @@ export async function runClean(opts) {
         const check = rowCheck(r, scratchDir);
         if (!check.ok && String(r.name ?? '').startsWith(SCRATCH_PREFIX) && isInsideDir(r.path, scratchDir)) {
           warnings.push(`Left workspace entry "${r.name}" (${r.path}): ${check.reason}`);
+          if (isScratchName(r.name)) somethingLeft = true;
         }
       }
 
@@ -153,7 +161,7 @@ export async function runClean(opts) {
           }
           warnings.push(...del.warnings);
           if (del.folder?.removed) removedFolders.push(del.folder.path);
-          if (del.folder?.skipped) foldersLeft = true;
+          if (del.folder?.skipped) somethingLeft = true;
         } catch (err) {
           stopIfDisconnected(err);
           failed.push({ kind: 'session', name: ref.name, path: ref.path, error: messageOf(err) });
@@ -207,7 +215,7 @@ export async function runClean(opts) {
       return {
         scratchDir,
         reportOnly: false,
-        leftBehind: foldersLeft || failed.length > 0 || rows.length >= QUERY_LIMIT,
+        leftBehind: somethingLeft || failed.length > 0 || rows.length >= QUERY_LIMIT,
         foreignOpen: 0,
         workspaceSessions,
         diskFolders,
@@ -232,7 +240,7 @@ export async function runClean(opts) {
 export function formatClean(data) {
   const lines = [`Scratch dir: ${data.scratchDir}`];
   if (data.reportOnly) {
-    lines.push('Mode:        report-only (a session that luna-tools did not create is open in LUNA)');
+    lines.push('Mode:        report-only (another session is open in LUNA)');
     lines.push(`Leftover workspace sessions: ${data.workspaceSessions.length}`);
     for (const s of data.workspaceSessions) lines.push(`  - ${s.name} (${s.path})`);
     lines.push(`Leftover folders on disk:    ${data.diskFolders.length}`);

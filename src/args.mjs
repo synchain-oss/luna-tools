@@ -4,7 +4,7 @@ import { EXIT, ToolError } from './errors.mjs';
 
 export const DEFAULT_URL = 'ws://127.0.0.1:4718';
 export const DEFAULT_SETTLE_SEC = 2;
-export const DEFAULT_PLUGIN_TIMEOUT_SEC = 20;
+export const DEFAULT_PLUGIN_TIMEOUT_SEC = 60;
 // Timers of more than 2^31 ms fire at once. A day leaves room for sums, and for twice --seconds.
 const MAX_SEC = 86_400;
 export const DEFAULT_SCRATCH_DIR = () => join(tmpdir(), 'luna-tools-scratch');

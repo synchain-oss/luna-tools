@@ -165,7 +165,7 @@ export function makeStubLuna({
         state.deleted.push(uid);
         const folder = folderOf(uid);
         if (rowAppearsAfterDelete) state.rows.push(rowAppearsAfterDelete);
-        if (deleteMode === 'throws') throw new Error('delete refused');
+        if (deleteMode === 'throws') throw Object.assign(new Error('delete refused'), { code: 'uasrv.default_error' });
         if (deleteMode !== 'db-error-sticky') {
           state.rows = state.rows.filter((r) => normUid(r.uid) !== normUid(uid));
           state.sessions = state.sessions.filter((s) => normUid(s.sessionPackageUid.value) !== normUid(uid));

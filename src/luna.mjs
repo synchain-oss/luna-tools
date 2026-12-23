@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from
 import { createRequire } from 'node:module';
 import { connect as tcpConnect } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
-import { EXIT, ToolError, errorInfo } from './errors.mjs';
+import { EXIT, ToolError, errorInfo, stepError } from './errors.mjs';
 import {
   checkScratchFolder,
   checkScratchPackagePath,
@@ -108,6 +108,7 @@ export function loadSdk(sdkDir) {
       'sdk_load_failed',
       `LUNA Builder SDK at "${file}" could not be loaded: ${err?.message ?? err}`,
       EXIT.UNAVAILABLE,
+      { rawCode: errorInfo(err).rawCode },
     );
   }
   const Luna = mod?.Luna ?? mod;
@@ -245,11 +246,14 @@ export async function engineFacts(luna) {
  * `sessionUid` names our own session too, for the time before it is loaded: it is not known
  * whether LUNA already says then which package it belongs to.
  *
- * A lost connection is passed on (exit code 3), never taken for a session that cannot be read.
+ * A lost connection is passed on (exit code 3), never taken for a session that cannot be read. So
+ * is a request LUNA did not answer in time: that is no news, neither "nobody is there" nor "somebody
+ * else is".
  */
 export async function openSessions(luna, packageUid, sessionUid) {
   const unlessLost = (otherwise) => (err) => {
     if (isDisconnect(err, luna)) throw asDisconnect(err);
+    if (err?.code === 'timeout') throw err;
     return otherwise(err);
   };
   await luna.sessions.ready();
@@ -448,17 +452,23 @@ export function verifyScratchTarget({ name, scratchDir, packagePath = null, allo
  * Find the open session that is our scratch session, checking both its package UID and its name.
  * Returns null when it is not open. `allowOthers` skips the "no other session is open" check,
  * for callers that already decided what the other open sessions are.
+ *
+ * `ref.sessionUid`, if known, finds it too while LUNA does not say yet which package it belongs to.
  */
 export async function findOurSession(luna, ref, { allowOthers = false } = {}) {
   checkScratchName(ref.name);
   if (!ref.packageUid) {
     throw new ToolError('internal', 'Missing scratch session packageUid.', EXIT.FAIL);
   }
-  const { ours } = allowOthers ? await openSessions(luna, ref.packageUid) : await refuseForeign(luna, ref.packageUid);
+  const { ours } = await (allowOthers ? openSessions : refuseForeign)(luna, ref.packageUid, ref.sessionUid);
   if (!ours) return null;
   await ours.ready();
   if (ours.name.value !== ref.name) {
     throw new ToolError('identity_mismatch', 'Open session name does not match the scratch session.', EXIT.FAIL);
+  }
+  const packageUid = ours.sessionPackageUid.value;
+  if (packageUid && normUid(packageUid) !== normUid(ref.packageUid)) {
+    throw new ToolError('identity_mismatch', 'Open session package UID does not match the scratch session.', EXIT.FAIL);
   }
   return ours;
 }
@@ -523,13 +533,13 @@ export async function closeScratchSession(
   if (!check.ok) {
     throw new ToolError('not_scratch', `Refusing to close session ${ref.name}: ${check.reason}.`, EXIT.FAIL);
   }
-  await stopPlayback(ours);
+  await wait(stopPlayback(ours));
   signal?.throwIfAborted();
-  await ours.save();
+  await wait(ours.save());
   signal?.throwIfAborted();
-  await luna.sessions.close(ours.uid);
+  await wait(luna.sessions.close(ours.uid));
   const closed = await until(
-    async () => !(await openSessions(luna, ref.packageUid)).ours,
+    async () => !(await openSessions(luna, ref.packageUid, ref.sessionUid)).ours,
     timeoutMs,
     pollMs,
     signal,
@@ -616,7 +626,8 @@ export function safeRemoveScratchFolder(folderPath, scratchDir, sessionName) {
 /**
  * Delete a scratch session package from LUNA's workspace, then deal with its folder on disk.
  * Handles the known Windows LUNA 3.1.3 quirk where delete_session sometimes returns
- * `device.database_error` even though the workspace row is actually removed.
+ * `device.database_error` even though the workspace row is actually removed. A delete_session LUNA
+ * did not answer in time may have been carried out too: then as well the workspace decides.
  *
  * A successful delete_session can remove the package folder itself (docs/FACTS.md, entry 7), so
  * it is sent only for a workspace entry LUNA lists with this package UID and name, that passes
@@ -688,43 +699,49 @@ export async function deleteScratchPackage(luna, ref, { scratchDir, timeoutMs = 
   try {
     // deletePackage is a @hidden API in the LUNA Builder SDK (not part of its documented, stable
     // surface), so a future SDK may rename or drop it; keep this the only place that calls it.
-    await luna.sessions.deletePackage(row.uid);
+    await wait(luna.sessions.deletePackage(row.uid));
   } catch (err) {
     if (isDisconnect(err, luna)) throw asDisconnect(err);
-    if (err?.code === 'device.database_error') {
-      deleteError = err;
-    } else {
-      throw new ToolError('delete_failed', `Failed to delete scratch session: ${err?.message ?? err}`, EXIT.FAIL);
+    if (err?.code !== 'device.database_error' && err?.code !== 'timeout') {
+      throw stepError('delete_failed', 'Failed to delete scratch session', err);
     }
+    deleteError = err;
   }
+  const quirk =
+    deleteError?.code === 'timeout'
+      ? 'LUNA did not answer delete_session in time'
+      : 'LUNA returned device.database_error on delete_session';
 
   const gone = await until(async () => !(await packageRow(luna, ref)), timeoutMs, pollMs, signal);
   if (!gone) {
-    const suffix = deleteError ? ` (LUNA returned ${deleteError.code})` : '';
+    const suffix = deleteError ? ` (${quirk})` : '';
     throw new ToolError(
       'delete_failed',
       `Scratch session is still present in the workspace after delete_session${suffix}.`,
       EXIT.FAIL,
+      { rawCode: deleteError?.code },
     );
   }
 
-  if (deleteError) {
-    warnings.push(
-      'LUNA returned device.database_error on delete_session, but the workspace entry was removed.',
-    );
-  }
+  if (deleteError) warnings.push(`${quirk}, but the workspace entry was removed.`);
 
   // Our entry is gone. A successful delete_session usually took the folder with it; whatever is
-  // left goes only if nothing else in LUNA carries its name.
+  // left goes only if nothing else in LUNA carries its name. Without an answer to that the entry is
+  // deleted all the same, so this is no failed delete: only the folder, if there is one, stays.
   let folder;
-  if (await wait(scratchNameInUse(luna, ref.name, { exceptUid: ref.packageUid }))) {
-    folder = {
-      removed: false,
-      skipped: true,
-      path: check.folderPath,
-      code: 'name_in_use',
-      reason: `LUNA still has another workspace entry or open session named "${ref.name}"`,
-    };
+  const stays = await wait(scratchNameInUse(luna, ref.name, { exceptUid: ref.packageUid })).then(
+    (inUse) =>
+      inUse && { code: 'name_in_use', reason: `LUNA still has another workspace entry or open session named "${ref.name}"` },
+    (err) => {
+      if (isDisconnect(err, luna)) throw asDisconnect(err);
+      signal?.throwIfAborted();
+      return { code: 'name_unknown', reason: `could not ask LUNA whether something else has its name: ${err?.message ?? err}` };
+    },
+  );
+  if (stays && folderOnDisk(check.folderPath).exists === false) {
+    folder = { removed: false, skipped: false, path: check.folderPath, reason: 'Folder does not exist on disk.' };
+  } else if (stays) {
+    folder = { removed: false, skipped: true, path: check.folderPath, ...stays };
   } else {
     // LUNA's answer came back, but nothing is removed once the connection is gone (the answer
     // may be incomplete) or after an interrupt.
@@ -738,7 +755,7 @@ export async function deleteScratchPackage(luna, ref, { scratchDir, timeoutMs = 
 
   return {
     deleted: true,
-    databaseError: !!deleteError,
+    databaseError: deleteError?.code === 'device.database_error',
     warnings,
     folder,
   };
