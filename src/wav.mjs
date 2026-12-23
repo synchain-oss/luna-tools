@@ -4,7 +4,8 @@ const GUID_PCM = '0100000000001000800000aa00389b71';
 const GUID_FLOAT = '0300000000001000800000aa00389b71';
 
 /**
- * Parse a WAV buffer and return metadata plus peak amplitude in dBFS.
+ * Parse a WAV buffer and return metadata plus peak amplitude in dBFS (null: digital silence).
+ * Float samples that are NaN or infinite are no part of the peak; `nonFiniteSamples` counts them.
  * Supports 16/24/32-bit integer PCM, 32-bit IEEE float, and WAVE_FORMAT_EXTENSIBLE.
  */
 export function parseWavBuffer(buf) {
@@ -78,6 +79,7 @@ export function parseWavBuffer(buf) {
   const bytesPerSample = fmt.bitDepth / 8;
   const frames = Math.floor(dataSize / fmt.blockAlign);
   let peakLinear = 0;
+  let nonFiniteSamples = 0;
 
   for (let f = 0; f < frames; f += 1) {
     const frameStart = dataOffset + f * fmt.blockAlign;
@@ -86,6 +88,10 @@ export function parseWavBuffer(buf) {
       let abs = 0;
       if (fmt.kind === 'float') {
         abs = Math.abs(buf.readFloatLE(pos));
+        if (!Number.isFinite(abs)) {
+          nonFiniteSamples += 1;
+          continue;
+        }
       } else if (fmt.bitDepth === 16) {
         abs = Math.abs(buf.readInt16LE(pos)) / 0x8000;
       } else if (fmt.bitDepth === 24) {
@@ -113,6 +119,7 @@ export function parseWavBuffer(buf) {
     durationSec,
     peakLinear,
     peakDbfs,
+    nonFiniteSamples,
   };
 }
 

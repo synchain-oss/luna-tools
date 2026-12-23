@@ -1,27 +1,24 @@
 import { EXIT } from '../errors.mjs';
-import { openSessions, withLuna } from '../luna.mjs';
+import { engineFacts, lunaStatus, openSessions, withLuna } from '../luna.mjs';
 
 export async function runStatus(opts) {
   const data = await withLuna(opts, async (luna) => {
-    const status = await luna.raw
-      .get('/status', { propfilter: ['name', 'version'], children: false, commands: false, flatvalue: true })
-      .catch(() => null);
-    const props = status?.properties ?? {};
-    const bufferSize = await luna.raw
-      .get('/preferences/io_buffer_size', { flatvalue: true })
-      .catch(() => null);
+    const status = await lunaStatus(luna);
+    const engine = await engineFacts(luna);
 
-    let audioEngine = { enabled: null, type: null, drivers: [] };
+    // Null, not an empty list, where LUNA does not say.
+    let audioEngine = { enabled: null, type: null, drivers: null };
     try {
       await luna.activeAudioEngine.load();
       audioEngine = {
         enabled: luna.activeAudioEngine.enabled.value ?? null,
         type: luna.activeAudioEngine.engineType.value ?? null,
-        drivers: (luna.activeAudioEngine.devices.value ?? []).map((d) => ({
-          id: d.id ?? null,
-          name: d.name ?? null,
-          type: d.type ?? null,
-        })),
+        drivers:
+          luna.activeAudioEngine.devices.value?.map((d) => ({
+            id: d.id ?? null,
+            name: d.name ?? null,
+            type: d.type ?? null,
+          })) ?? null,
       };
     } catch {
       // Older engines may not expose active_audio_engine.
@@ -29,11 +26,9 @@ export async function runStatus(opts) {
 
     const sessions = await openSessions(luna, null);
     return {
-      luna: {
-        name: props.name ?? null,
-        version: props.version ?? null,
-      },
-      ioBufferSize: typeof bufferSize === 'number' ? bufferSize : null,
+      luna: status,
+      ioBufferSize: engine.bufferSize,
+      sampleRate: engine.sampleRate,
       audioEngine,
       openSessions: {
         count: sessions.liveCount,
@@ -47,12 +42,13 @@ export async function runStatus(opts) {
 }
 
 export function formatStatus(data) {
-  const drivers = data.audioEngine.drivers.map((d) => d.name).filter(Boolean);
+  const drivers = data.audioEngine.drivers?.map((d) => d.name).filter(Boolean);
   const lines = [
     `LUNA:          ${data.luna.name ?? 'LUNA'} ${data.luna.version ?? '(unknown version)'}`,
     `Buffer size:   ${data.ioBufferSize ?? '(unavailable)'}`,
+    `Sample rate:   ${data.sampleRate ?? '(unavailable)'}`,
     `Audio engine:  ${data.audioEngine.enabled === null ? '(unavailable)' : data.audioEngine.enabled ? 'enabled' : 'disabled'}${data.audioEngine.type ? ` (${data.audioEngine.type})` : ''}`,
-    `Active driver: ${drivers.length ? drivers.join(', ') : '(none)'}`,
+    `Active driver: ${!drivers ? '(unavailable)' : drivers.length ? drivers.join(', ') : '(none)'}`,
     `Open sessions: ${data.openSessions.count} (scratch: ${data.openSessions.scratchCount}, other: ${data.openSessions.otherCount})`,
   ];
   return lines.join('\n');

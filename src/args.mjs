@@ -4,6 +4,9 @@ import { EXIT, ToolError } from './errors.mjs';
 
 export const DEFAULT_URL = 'ws://127.0.0.1:4718';
 export const DEFAULT_SETTLE_SEC = 2;
+export const DEFAULT_PLUGIN_TIMEOUT_SEC = 60;
+// Timers of more than 2^31 ms fire at once. A day leaves room for sums, and for twice --seconds.
+const MAX_SEC = 86_400;
 export const DEFAULT_SCRATCH_DIR = () => join(tmpdir(), 'luna-tools-scratch');
 
 export function helpText() {
@@ -19,7 +22,8 @@ Commands:
 Global options:
   --url <ws-url>         LUNA WebSocket URL (default: ${DEFAULT_URL})
   --sdk <dir>            Path to LUNA Builder SDK dist directory (or set LUNA_SDK env var)
-  --json                 Print a single JSON object to stdout
+  --json                 Print a single JSON object to stdout, whatever happens (docs/JSON.md)
+  --exit-with-stdin      Stop and clean up, as for SIGINT, when standard input ends (exit code ${EXIT.STDIN_END})
   -h, --help             Show this help message
 
 plugins options:
@@ -31,6 +35,7 @@ render options:
   --insert <pluginId>    Plugin ID to insert on the track (repeatable, applied in order)
   --realtime             Bounce in real time instead of offline
   --seconds <N>          Bounce duration in seconds (default: input WAV duration)
+  --plugin-timeout <N>   Seconds the plugins may take to load, all together (default: ${DEFAULT_PLUGIN_TIMEOUT_SEC})
   --settle <N>           Seconds to wait before bouncing (default: ${DEFAULT_SETTLE_SEC})
   --keep                 Keep the scratch session instead of closing and deleting it
   --scratch-dir <dir>    Directory for scratch sessions (default: OS temp dir / luna-tools-scratch)
@@ -43,6 +48,7 @@ Exit codes:
   1    Command ran, but the result indicates failure (e.g. plugin not listed, foreign session open, cleanup failed)
   2    Usage error
   3    Cannot connect to LUNA, lost the connection, or SDK missing or unloadable
+  4    Standard input ended, with --exit-with-stdin (cleanup runs first)
   130  Interrupted by SIGINT (cleanup runs first; a second signal exits immediately)
   143  Interrupted by SIGTERM (same)
 `;
@@ -64,12 +70,17 @@ function takeValue(argv, index, flag) {
   return value;
 }
 
+function refuseHuge(num, raw, flag) {
+  if (num > MAX_SEC) throw new ToolError('bad_args', `${flag} must be at most ${MAX_SEC}, got "${raw}"`, EXIT.USAGE);
+  return num;
+}
+
 function parsePositiveNumber(raw, flag) {
   const num = Number(raw);
   if (!Number.isFinite(num) || num <= 0) {
     throw new ToolError('bad_args', `${flag} must be a positive number, got "${raw}"`, EXIT.USAGE);
   }
-  return num;
+  return refuseHuge(num, raw, flag);
 }
 
 function parseNonNegativeNumber(raw, flag) {
@@ -77,7 +88,7 @@ function parseNonNegativeNumber(raw, flag) {
   if (!Number.isFinite(num) || num < 0) {
     throw new ToolError('bad_args', `${flag} must be a non-negative number, got "${raw}"`, EXIT.USAGE);
   }
-  return num;
+  return refuseHuge(num, raw, flag);
 }
 
 export function parseArgs(argv) {
@@ -86,6 +97,7 @@ export function parseArgs(argv) {
     url: DEFAULT_URL,
     sdk: undefined,
     json: false,
+    exitWithStdin: false,
     help: false,
     positionals: [],
     cache: undefined,
@@ -95,6 +107,7 @@ export function parseArgs(argv) {
     realtime: false,
     seconds: undefined,
     settleSec: DEFAULT_SETTLE_SEC,
+    pluginTimeoutSec: DEFAULT_PLUGIN_TIMEOUT_SEC,
     keep: false,
     scratchDir: undefined,
   };
@@ -109,6 +122,11 @@ export function parseArgs(argv) {
     }
     if (arg === '--json') {
       opts.json = true;
+      i += 1;
+      continue;
+    }
+    if (arg === '--exit-with-stdin') {
+      opts.exitWithStdin = true;
       i += 1;
       continue;
     }
@@ -149,6 +167,11 @@ export function parseArgs(argv) {
     }
     if (arg === '--seconds') {
       opts.seconds = parsePositiveNumber(takeValue(argv, i, arg), arg);
+      i += 2;
+      continue;
+    }
+    if (arg === '--plugin-timeout') {
+      opts.pluginTimeoutSec = parsePositiveNumber(takeValue(argv, i, arg), arg);
       i += 2;
       continue;
     }

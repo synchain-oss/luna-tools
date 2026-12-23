@@ -1,7 +1,7 @@
 // Safety tests for `clean` and the scratch-session helpers, against an in-memory stand-in for LUNA.
 // They need no SDK, so CI runs them. Every folder assertion is about a real folder on disk.
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { parseArgs } from '../src/args.mjs';
@@ -148,6 +148,8 @@ for (const deleteMode of ['db-error-sticky', 'throws']) {
     assert.equal(exitCode, 1);
     assert.equal(data.failed.length, 1);
     assert.equal(data.failed[0].name, a.name);
+    assert.equal(data.error.code, 'cleanup_failed');
+    assert.equal(data.leftBehind, true);
     assert.deepEqual(stub.state.deleted, [a.row.uid], 'delete was tried exactly once');
     assert.equal(stub.state.rows.length, 1, 'the entry is still in the workspace');
     assert.deepEqual(data.removedSessions, []);
@@ -211,6 +213,7 @@ test('clean leaves orphan folders whose names only start with the prefix', async
   const { exitCode, data } = await clean(scratch, stub);
   assert.equal(exitCode, 0, JSON.stringify(data));
   assert.deepEqual(data.removedFolders, [goodDir]);
+  assert.equal(data.leftBehind, false, 'they are not ours');
   for (const d of dirs) assert.equal(existsSync(d), true, `${d} must stay`);
   assert.equal(existsSync(goodDir), false);
   for (const n of bad) assert.ok(data.warnings.some((w) => w.includes(n)), `${n} should be reported`);
@@ -246,6 +249,7 @@ test('clean skips an orphan folder when it cannot ask LUNA about it', async () =
   const { data } = await clean(scratch, stub);
   assert.equal(existsSync(dir), true);
   assert.deepEqual(data.removedFolders, []);
+  assert.equal(data.leftBehind, true);
   assert.ok(data.warnings.some((w) => w.includes('could not ask LUNA')));
 });
 
@@ -305,6 +309,57 @@ test('clean only reports when an open session has this tool\'s name format but i
   assert.ok(!JSON.stringify(data).includes(name), 'their session name is not printed');
 });
 
+test('clean, report only: leftBehind says whether something of luna-tools is there, or may be', async () => {
+  const entry = (name, path) => ({ uid: uidOf(900), name, path });
+  const elsewhere = (name) => join(TMP, 'somebody', name, `${name}.luna`);
+  for (const [what, left, make] of [
+    ['nothing', false, () => ({})],
+    ['a folder whose name only starts alike', false, (scratch) => void makeFolder(scratch, 'LunaToolsScratch-mine')],
+    ['a folder', true, (scratch) => void makeFolder(scratch, ourName())],
+    ['an entry', true, (scratch, name) => ({ rows: [entry(name, rowPathOf(scratch, name))] })],
+    ['an entry with another path in the scratch dir', true, (scratch, name) => ({ rows: [entry(name, join(scratch, name, 'other.luna'))] })],
+    ['an open session of this scratch dir', true, (scratch, name) => ({ sessions: [{ name, packageUid: 'a', packagePath: rowPathOf(scratch, name) }] })],
+    ['an open session of another scratch dir', true, (scratch, name) => ({ sessions: [{ name, packageUid: 'a', packagePath: elsewhere(name) }] })],
+    ['an open session whose name cannot be read', true, () => ({ sessions: [{ name: undefined, packageUid: 'a', packagePath: null }] })],
+    ['more entries than were asked for', true, () => ({ rows: Array.from({ length: 200 }, () => entry(ourName(), elsewhere('x'))) })],
+  ]) {
+    const scratch = freshScratch();
+    const { rows = [], sessions = [] } = make(scratch, ourName()) ?? {};
+    const theirs = { name: 'Private Song', packageUid: uidOf(901), packagePath: elsewhere('Private Song') };
+    const stub = makeStubLuna({ rows, sessions: [theirs, ...sessions] });
+    const { data } = await clean(scratch, stub);
+    assert.equal(data.reportOnly, true);
+    assert.equal(data.error.code, 'session_open');
+    assert.equal(data.leftBehind, left, what);
+    assert.deepEqual(stub.state.ops, []);
+  }
+});
+
+test('clean: leftBehind when an entry or a folder of a scratch session has to stay, or the list of entries was full', async () => {
+  const scratch = freshScratch();
+  const name = ourName();
+  // A generated name in the scratch dir, but not the path render gives it.
+  const odd = makeStubLuna({ rows: [{ uid: uidOf(902), name, path: join(scratch, name, 'other.luna') }] });
+  const left = await clean(scratch, odd);
+  assert.equal(left.exitCode, 0, JSON.stringify(left.data));
+  assert.equal(left.data.leftBehind, true);
+  assert.deepEqual(odd.state.ops, []);
+
+  // An entry that cannot be deleted and has no folder; a folder's name that is taken by something else.
+  const gone = leftover(scratch, { uid: uidOf(904), folder: false });
+  const refused = await clean(scratch, makeStubLuna({ rows: [gone.row], deleteMode: 'throws' }));
+  assert.deepEqual([refused.data.error.code, refused.data.leftBehind], ['cleanup_failed', true]);
+  const file = join(scratch, ourName());
+  writeFileSync(file, 'x');
+  const kept = await clean(scratch, makeStubLuna());
+  assert.deepEqual([kept.exitCode, kept.data.leftBehind, existsSync(file)], [0, true, true], JSON.stringify(kept.data));
+  rmSync(file);
+
+  const full = (length) => makeStubLuna({ rows: Array.from({ length }, () => ({ uid: uidOf(903), name: ourName(), path: '/elsewhere/x.luna' })) });
+  assert.equal((await clean(scratch, full(200))).data.leftBehind, true, 'there may be more');
+  assert.equal((await clean(scratch, full(199))).data.leftBehind, false, 'all of them are elsewhere');
+});
+
 test('clean only reports when an open session sits in the scratch dir but its name is not in this tool\'s format', async () => {
   const scratch = freshScratch();
   const a = leftover(scratch, { uid: uidOf(12) });
@@ -360,6 +415,8 @@ test('clean leaves a session it could not close alone: no delete, and the folder
   assert.equal(exitCode, 1);
   assert.equal(data.failed.length, 1);
   assert.equal(data.failed[0].kind, 'open-session');
+  assert.equal(data.error.code, 'cleanup_failed');
+  assert.equal(data.leftBehind, true);
   assert.deepEqual(stub.state.deleted, [], 'never delete the package of a session that is still open');
   assert.equal(existsSync(a.dir), true);
 });
@@ -392,6 +449,7 @@ test('clean closes an open session whose package LUNA does not list, but deletes
   const { exitCode, data } = await clean(scratch, stub);
   assert.equal(exitCode, 1, 'leftovers are not a success: ' + JSON.stringify(data));
   assert.deepEqual(data.failed.map((x) => [x.kind, x.name]), [['not_listed', a.name]]);
+  assert.equal(data.leftBehind, true);
   assert.deepEqual(stub.state.ops, [`save ${a.uid}`, 'close open_0'], 'saved and closed, and no delete was sent');
   assert.equal(data.closedSessions.length, 1);
   assert.deepEqual(data.removedSessions, []);
@@ -428,7 +486,7 @@ test('deleteScratchPackage refuses a scratch session without a package UID befor
   for (const packageUid of ['', undefined, null]) {
     await assert.rejects(
       deleteScratchPackage(stub.luna, { name, packageUid }, { scratchDir: scratch, timeoutMs: 200, pollMs: 20 }),
-      (err) => err.code === 'bad_args',
+      (err) => err.code === 'internal',
     );
   }
   assert.equal(stub.state.queries, 0);
@@ -1078,6 +1136,7 @@ test(
 
     assert.equal(exitCode, 0, JSON.stringify(data));
     assert.deepEqual(data.removedFolders, []);
+    assert.equal(data.leftBehind, true);
     assert.ok(data.warnings.some((w) => w.includes(dir) && /EACCES|permission/i.test(w)), JSON.stringify(data.warnings));
     assert.equal(existsSync(join(dir, 'Audio', 'a.wav')), true);
   },
@@ -1195,6 +1254,13 @@ test('deleteScratchPackage sends no delete while LUNA reports an open session on
   assert.equal(existsSync(a.dir), true);
 });
 
+test('openSessions: the focused session is not somebody else\'s when it has the UID of our own', async () => {
+  const stub = makeStubLuna();
+  stub.luna.raw.get = async (path) => (path === '/sessions/focused_session' ? 'f'.repeat(32) : { properties: { name: 'x' } });
+  assert.equal((await openSessions(stub.luna, uidOf(95), 'f'.repeat(32))).foreign, 0);
+  assert.equal((await openSessions(stub.luna, uidOf(95), 'e'.repeat(32))).foreign, 1);
+});
+
 // ---- Interrupts while clean closes and deletes (steps 1 and 2) ----
 
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1293,6 +1359,25 @@ test('step 1: an interrupt while the session is saved means it is not closed', a
   assert.deepEqual(stub.state.ops, [`save ${a.uid}`]);
   assert.equal(existsSync(a.dir), true);
 });
+
+for (const [what, obj, method, ops] of [
+  ['stops the playback', (stub) => stub.state.sessions[0].transport, 'stop', () => []],
+  ['saves the session', (stub) => stub.state.sessions[0], 'save', () => []],
+  ['closes the session', (stub) => stub.luna.sessions, 'close', (a) => [`save ${a.uid}`]],
+  ['deletes the entry', (stub) => stub.luna.sessions, 'deletePackage', (a) => [`save ${a.uid}`, 'close open_0']],
+]) {
+  test(`an interrupt while LUNA ${what} ends clean at once, and nothing more is sent`, { timeout: 20_000 }, async () => {
+    const scratch = freshScratch();
+    const { a, stub } = openLeftover(scratch, uidOf(108));
+    const interrupt = new AbortController();
+    slowAt(obj(stub), method, 1, interrupt);
+
+    const { exitCode, json, ms } = await timedClean(scratch, stub, interrupt);
+    assert.equal(exitCode, 130, JSON.stringify(json));
+    assert.ok(ms < 1500, `took ${ms} ms`);
+    assert.deepEqual(stub.state.ops, ops(a), 'what LUNA is doing itself comes on top, later');
+  });
+}
 
 test('step 1: an interrupt while clean waits for the session to close ends it at once; nothing is deleted', { timeout: 30_000 }, async () => {
   const scratch = freshScratch();

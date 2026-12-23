@@ -13,6 +13,7 @@ import { after, test } from 'node:test';
 import { parseArgs } from '../src/args.mjs';
 import { runCli } from '../src/cli.mjs';
 import { runClean } from '../src/commands/clean.mjs';
+import { runDevices } from '../src/commands/devices.mjs';
 import { formatRender, runRender } from '../src/commands/render.mjs';
 import { ToolError } from '../src/errors.mjs';
 import { makeSessionName } from '../src/paths.mjs';
@@ -29,6 +30,7 @@ const BIN = fileURLToPath(new URL('../bin/luna-tools.mjs', import.meta.url));
 const SIGNAL_PRELOAD = pathToFileURL(fileURLToPath(new URL('./emit-signal-on-stdin.mjs', import.meta.url))).href;
 const PLUGIN = 'com.example.vst3.00000000000000000000000000000001';
 
+let counter = 0;
 let startFakeLuna;
 let writeFloatWav;
 if (HAS_SDK) {
@@ -118,6 +120,9 @@ test('status reports version, buffer, audio engine, driver, and counts without l
   assert.equal(json.ok, true);
   assert.equal(json.luna.version, '3.1.3.4723');
   assert.equal(json.ioBufferSize, 256);
+  assert.equal(json.sampleRate, 48000);
+  assert.equal(json.versions.luna, '3.1.3.4723');
+  assert.match(json.versions.sdk, /^\d+\.\d+/);
   assert.equal(json.audioEngine.enabled, true);
   assert.equal(json.audioEngine.drivers[0].name, 'Studio Interface');
   assert.equal(json.openSessions.count, 1);
@@ -174,6 +179,14 @@ test('devices lists connected drivers and device outputs', { skip: SKIP_REASON }
   assert.deepEqual(json.devices[0].outputs[0].ioType, ['CtrlRoom']);
 });
 
+test('devices: outputs LUNA did not give in time are null, not an empty list', { skip: SKIP_REASON }, async (t) => {
+  const f = await startFakeLuna({ hangOnce: (verb, path) => path === '/devices/mock_dev_1/outputs' });
+  t.after(() => f.close());
+
+  const { data } = await runDevices({ ...parseArgs(['devices', '--url', f.url]), requestTimeoutMs: 700 });
+  assert.deepEqual(data.devices, [{ id: 'mock_dev_1', name: 'Mock Audio Device', outputs: null }]);
+});
+
 // ---- exit code 3 ----
 
 test('exit code 3: nothing listens at --url', { skip: SKIP_REASON }, async () => {
@@ -190,6 +203,7 @@ test('exit code 3: nothing listens at --url', { skip: SKIP_REASON }, async () =>
   const status = await runJson(['status', '--url', url]);
   assert.equal(status.exitCode, 3, JSON.stringify(status.json));
   assert.equal(status.json.ok, false);
+  assert.equal(status.json.error.code, 'not_running');
 
   const scratch = join(TMP, 'scratch-refused');
   const render = await runJson([
@@ -232,6 +246,9 @@ test('render bounces WAV offline, and deleting the session takes the folder LUNA
   assert.equal(existsSync(join(scratch, json.session.name)), false, 'and it is gone');
   assert.equal(json.cleanup.folder.removed, false, 'LUNA removed it with the session, not the tool');
   assert.equal(json.cleanup.folder.skipped, false, JSON.stringify(json.cleanup.folder));
+  assert.deepEqual(json.inserts, [{ slot: 'effect_0', pluginId: PLUGIN, loaded: true, error: null }]);
+  assert.deepEqual(json.engine.before, { bufferSize: 256, sampleRate: 48000 });
+  assert.deepEqual(json.engine.after, json.engine.before);
   assert.equal(f.engine.children('/sessions').length, 0);
   assert.equal(f.engine.children('/workspace/sessions').length, 0);
 
@@ -268,6 +285,21 @@ test('render --keep leaves the session; clean then saves, closes and deletes it 
   assert.equal(f.engine.children('/workspace/sessions').length, 0);
 });
 
+test('render asks for the sample rate again after the export', { skip: SKIP_REASON }, async (t) => {
+  const f = await startFakeLuna();
+  t.after(() => f.close());
+  const renderCmds = f.engine.nodes.get('/renders').commands;
+  const start = renderCmds.get('start');
+  renderCmds.set('start', (data, eng) => {
+    f.engine.nodes.get('/devices/mock_dev_1').properties.set('sample_rate', 96000); // and nobody is told
+    return start(data, eng);
+  });
+
+  const { json } = await runJson(renderArgv(f, 'rate').argv);
+  assert.equal(json.error, null, JSON.stringify(json.error));
+  assert.deepEqual([json.engine.before.sampleRate, json.engine.after.sampleRate], [48000, 96000]);
+});
+
 test('render cleans up a session that was created even though new_session failed', { skip: SKIP_REASON }, async (t) => {
   const f = await startFakeLuna({ newSessionReplyLost: true });
   t.after(() => f.close());
@@ -275,7 +307,8 @@ test('render cleans up a session that was created even though new_session failed
   const { argv, scratch } = renderArgv(f, 'lost');
   const { exitCode, json } = await runJson(argv);
   assert.equal(exitCode, 1);
-  assert.equal(json.error.code, 'uasrv.timeout');
+  assert.equal(json.error.code, 'luna_error');
+  assert.equal(json.error.rawCode, 'uasrv.timeout');
   assert.equal(json.cleanup.ok, true, JSON.stringify(json.cleanup));
   assert.equal(json.cleanup.deleted, true);
   assert.equal(existsSync(join(scratch, json.session.name)), false, 'its folder is gone too');
@@ -344,6 +377,85 @@ test('render still cleans up scratch session when bounce fails', { skip: SKIP_RE
   assert.equal(f.engine.children('/workspace/sessions').length, 0);
 });
 
+test('render exports nothing when LUNA does not have a requested plugin', { skip: SKIP_REASON }, async (t) => {
+  const f = await startFakeLuna();
+  t.after(() => f.close());
+
+  const { argv, out } = renderArgv(f, 'no-plugin', ['--insert', PLUGIN, '--insert', 'com.example.vst3.none']);
+  const { exitCode, json } = await runJson(argv);
+  assert.equal(exitCode, 1);
+  assert.equal(json.error.code, 'plugin_load_failed');
+  assert.equal(json.error.rawCode, 'mixer.missing_plug-in');
+  assert.deepEqual(json.inserts.map((i) => i.loaded), [true, false]);
+  assert.equal(existsSync(out), false);
+  assert.equal(ourRenders(f).length, 0, 'no export was started');
+  assert.equal(json.cleanup.leftBehind, false, JSON.stringify(json.cleanup));
+});
+
+for (const [request, hangOnce, code] of [
+  ['a slot read', (verb, path) => verb === 'get' && path.endsWith('/effects/effect_0'), undefined],
+  ['the insert request, nor take the plugin', (verb, path) => verb === 'post' && path.endsWith('/set_inserts'), 'plugin_load_timeout'],
+]) {
+  test(`render keeps asking until --plugin-timeout when LUNA does not answer ${request}`, { skip: SKIP_REASON }, async (t) => {
+    const f = await startFakeLuna({ hangOnce });
+    t.after(() => f.close());
+
+    const { argv, out } = renderArgv(f, `unanswered-${code}`, ['--insert', PLUGIN, '--plugin-timeout', '2']);
+    const { data } = await runRender({ ...parseArgs(argv), requestTimeoutMs: 700, notice: () => undefined });
+    assert.ok(f.log.some((x) => x.hung), 'the request was left unanswered');
+    assert.equal(data.error?.code, code, JSON.stringify(data.error));
+    assert.deepEqual(data.inserts.map((i) => i.loaded), [!code]);
+    assert.equal(existsSync(out), !code);
+    assert.equal(data.cleanup.leftBehind, false, JSON.stringify(data.cleanup));
+  });
+}
+
+// What the SDK remembers of a slot is not what LUNA says about it now, and an instance is not all there is to say.
+for (const [what, change, code, rawCode] of [
+  ['its track is deleted', (f, slot) => f.engine.removeNode(slot.replace(/\/effects\/.*/, '')), 'plugin_load_timeout', undefined],
+  ['its session is closed', (f, slot) => f.engine.removeNode(slot.replace(/\/tracks\/.*/, '')), 'session_gone', undefined],
+  ['it has no license', (f, slot) => f.engine.setValue(slot, 'plugin_license_error', 'mixer.plugin_not_licensed'), 'plugin_load_failed', 'mixer.plugin_not_licensed'],
+  ['it is switched off', (f, slot) => f.engine.setValue(slot, 'plugin_power', false), 'plugin_load_timeout', undefined],
+]) {
+  test(`render exports nothing when a plugin had loaded, but then ${what}`, { skip: SKIP_REASON }, async (t) => {
+    const f = await startFakeLuna();
+    t.after(() => f.close());
+
+    const { argv, out } = renderArgv(f, `later-${counter++}`, ['--insert', PLUGIN, '--settle', '1', '--plugin-timeout', '1.5']);
+    const done = runJson(argv);
+    const slot = await waitFor(() =>
+      [...f.engine.nodes.keys()].find((path) => path.endsWith('/effects/effect_0') && f.engine.value(path, 'external_sdk_instance_id')),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    change(f, slot);
+    const { exitCode, json } = await done;
+    assert.equal(exitCode, 1, JSON.stringify(json));
+    assert.equal(json.error.code, code, JSON.stringify(json.error));
+    assert.equal(json.error.rawCode, rawCode);
+    assert.equal(json.inserts[0].loaded, false);
+    assert.equal(json.inserts[0].error, rawCode ?? null);
+    assert.equal(existsSync(out), false);
+    assert.equal(json.cleanup.leftBehind, false, JSON.stringify(json.cleanup));
+  });
+}
+
+test('render never closes a session somebody opened while LUNA was creating the scratch session', { skip: SKIP_REASON }, async (t) => {
+  const f = await startFakeLuna();
+  t.after(() => f.close());
+  const sessionCmds = f.engine.nodes.get('/sessions').commands;
+  const newSession = sessionCmds.get('new_session');
+  sessionCmds.set('new_session', (data, eng) => {
+    f.engine.addSession('somebodys', { name: 'Private Song', packageUid: 'e'.repeat(32) });
+    return newSession(data, eng);
+  });
+
+  const { json } = await runJson(renderArgv(f, 'meanwhile').argv);
+  assert.ok(f.engine.children('/sessions').includes('somebodys'), 'still open');
+  assert.equal(json.error?.code, 'session_open', JSON.stringify(json));
+  assert.equal(json.cleanup.leftBehind, true);
+  assert.ok(!f.log.some((x) => /\/(load|close|delete)_session$|\/save/.test(x.path)), 'nothing was loaded, saved, closed or deleted');
+});
+
 test('render deletes nothing, and says so, when LUNA does not list the entry', { skip: SKIP_REASON }, async (t) => {
   const f = await startFakeLuna({ unlistedPackages: true });
   t.after(() => f.close());
@@ -390,12 +502,25 @@ test('render that runs out of time aborts only its own export', { skip: SKIP_REA
   const { argv } = renderArgv(f, 'hang');
   const { exitCode, data } = await runFast(argv);
   assert.equal(exitCode, 1);
-  assert.equal(data.error.code, 'no_effect', JSON.stringify(data.error));
+  assert.equal(data.error.code, 'render_failed', JSON.stringify(data.error));
   assert.equal(data.cleanup.ok, true, JSON.stringify(data.cleanup));
   const mine = ourRenders(f);
   assert.equal(mine.length, 1);
   assert.equal(renderState(f, mine[0]), 'aborted', 'its own export was aborted');
   assert.equal(renderState(f, 'foreign_render'), 'running', 'the other export was not');
+});
+
+test('render aborts its own export, and only that, when LUNA did not confirm its start in time', { skip: SKIP_REASON }, async (t) => {
+  const f = await startFakeLuna({ foreignRender: true, renderHang: true, loseReply: (verb, path) => path === '/renders/start' });
+  t.after(() => f.close());
+
+  const { argv } = renderArgv(f, 'start-lost', ['--realtime']);
+  const { data } = await runFast(argv, { requestTimeoutMs: 700 });
+  assert.equal(data.error.code, 'render_failed', JSON.stringify(data.error));
+  assert.equal(data.error.rawCode, 'timeout');
+  assert.equal(renderState(f, ourRenders(f)[0]), 'aborted');
+  assert.equal(renderState(f, 'foreign_render'), 'running');
+  assert.equal(data.cleanup.leftBehind, false, JSON.stringify(data.cleanup));
 });
 
 test('render --keep also aborts its own unfinished export, and still only that one', { skip: SKIP_REASON }, async (t) => {
